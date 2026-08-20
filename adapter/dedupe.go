@@ -19,6 +19,10 @@ func newSeenCache(ttl time.Duration, max int) *seenCache {
 	return &seenCache{ttl: ttl, max: max, items: make(map[string]time.Time)}
 }
 
+// seen 原子地判断 id 是否为重复消息并将其标记为已见：
+// 首次见到返回 false 并记录 id；在 TTL 窗口内再次见到返回 true。
+// 注意：seen 在判重的同时即写入记录，若随后本地投递失败，需调用 forget 撤销，
+// 否则重投的同一消息会被误判为重复（见 Bridge.handleRemote）。
 func (c *seenCache) seen(id string) bool {
 	if c == nil || id == "" {
 		return false
@@ -51,4 +55,18 @@ func (c *seenCache) purgeLocked(now time.Time) {
 			return
 		}
 	}
+}
+
+// forget 删除指定 id 的去重记录。
+//
+// 用于本地投递失败后撤销 seen 的「已见」标记：seen 在判重时即原子记录 id，
+// 若随后的本地投递失败，需调用 forget 回滚，使 transport 重投的同一消息不会被
+// 误判为重复而丢弃（保障 at-least-once 的重投能力）。
+func (c *seenCache) forget(id string) {
+	if c == nil || id == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.items, id)
+	c.mu.Unlock()
 }

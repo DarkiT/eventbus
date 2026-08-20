@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"maps"
+	"strings"
 	"time"
 )
 
@@ -63,6 +64,7 @@ type options struct {
 	enqueueTimeout  time.Duration
 	outboundBuffer  int
 	outboundWorkers int
+	consumerGroup   string
 	dedupTTL        time.Duration
 	dedupMaxEntries int
 	localPriority   int
@@ -157,6 +159,18 @@ func WithOutboundWorkers(workers int) Option {
 	return func(o *options) {
 		if workers > 0 {
 			o.outboundWorkers = workers
+		}
+	}
+}
+
+// WithConsumerGroup 设置远端订阅使用的消费组名称。
+//
+// 启用后 Bridge 会要求 Transport 同时声明 ConsumerGroup 能力并实现
+// ConsumerGroupTransport；否则 Start 返回 ErrConsumerGroupUnsupported。
+func WithConsumerGroup(group string) Option {
+	return func(o *options) {
+		if group = strings.TrimSpace(group); group != "" {
+			o.consumerGroup = group
 		}
 	}
 }

@@ -48,6 +48,15 @@ func (m Message) Clone() Message {
 // EnsureDefaults 补齐消息 ID、时间戳与 Headers，返回可安全修改的新消息。
 func (m Message) EnsureDefaults(origin string) Message {
 	m = m.Clone()
+	m.ensureDefaultsInPlace(origin)
+	return m
+}
+
+// ensureDefaultsInPlace 就地补齐消息的 ID、时间戳、Origin 与 Headers，不做深拷贝。
+//
+// 仅用于 Bridge 自产、未与外部共享的出站消息（Payload/Headers 均为 Bridge 新建、独占），
+// 借此避免 EnsureDefaults 的多余 Clone。外部传入、可能被共享的消息仍应使用 EnsureDefaults。
+func (m *Message) ensureDefaultsInPlace(origin string) {
 	if strings.TrimSpace(m.ID) == "" {
 		m.ID = NewMessageID()
 	}
@@ -60,7 +69,6 @@ func (m Message) EnsureDefaults(origin string) Message {
 	if m.Headers == nil {
 		m.Headers = make(map[string]string)
 	}
-	return m
 }
 
 // NewMessageID 生成适合作为跨节点去重键的随机消息 ID。

@@ -24,6 +24,8 @@ var (
 	ErrUnsupportedPayload = errors.New("adapter: unsupported payload type")
 	// ErrInvalidPattern 表示远端订阅 pattern 为空或格式不被 adapter 接受。
 	ErrInvalidPattern = errors.New("adapter: invalid pattern")
+	// ErrConsumerGroupUnsupported 表示调用方启用了消费组，但 Transport 未声明或未实现消费组语义。
+	ErrConsumerGroupUnsupported = errors.New("adapter: consumer group unsupported by transport")
 )
 
 // TransportHandler 是 transport 收到远端消息后的回调。
@@ -37,6 +39,15 @@ type Transport interface {
 	Subscribe(ctx context.Context, pattern string, handler TransportHandler) (Subscription, error)
 	Close() error
 	Capabilities() Capabilities
+}
+
+// ConsumerGroupTransport 是可选扩展接口，用于 broker-native 竞争消费 / 消费组订阅。
+//
+// Redis Stream、NATS JetStream、Kafka 等 adapter 可实现该接口；Bridge 仅在调用方显式配置
+// WithConsumerGroup 且 Transport.Capabilities().ConsumerGroup 为 true 时使用它。
+type ConsumerGroupTransport interface {
+	Transport
+	SubscribeGroup(ctx context.Context, pattern string, group string, handler TransportHandler) (Subscription, error)
 }
 
 // Subscription 表示远端订阅句柄，Bridge.Close 会调用 Close 释放资源。

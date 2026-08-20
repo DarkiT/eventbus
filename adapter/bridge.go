@@ -120,7 +120,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 	}
 
 	for _, pattern := range b.options.remotePatterns {
-		sub, err := b.transport.Subscribe(ctx, pattern, b.handleRemote)
+		sub, err := b.subscribeRemote(ctx, pattern)
 		if err != nil {
 			b.closeLocked()
 			return err
@@ -138,14 +138,32 @@ func (b *Bridge) Start(ctx context.Context) error {
 	return nil
 }
 
+func (b *Bridge) subscribeRemote(ctx context.Context, pattern string) (Subscription, error) {
+	if b.options.consumerGroup == "" {
+		return b.transport.Subscribe(ctx, pattern, b.handleRemote)
+	}
+	if !b.transport.Capabilities().ConsumerGroup {
+		return nil, ErrConsumerGroupUnsupported
+	}
+	grouped, ok := b.transport.(ConsumerGroupTransport)
+	if !ok {
+		return nil, ErrConsumerGroupUnsupported
+	}
+	return grouped.SubscribeGroup(ctx, pattern, b.options.consumerGroup, b.handleRemote)
+}
+
 // Close 停止 Bridge 并释放远端订阅；只有 WithOwnTransport(true) 时才关闭 Transport。
 func (b *Bridge) Close() error {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.closeLocked()
+	err := b.closeLocked()
+	b.mu.Unlock()
+	// 在锁外等待出站 worker 退出：worker 可能正卡在慢 transport.Publish，
+	// 若持锁等待会长时间阻塞其他拿锁者（Start / Close / Stats 等）。
+	b.workerWG.Wait()
+	return err
 }
 
 func (b *Bridge) closeLocked() error {
@@ -178,7 +196,8 @@ func (b *Bridge) closeLocked() error {
 			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	b.workerWG.Wait()
+	// 不在此（持锁）等待 worker 退出，由调用方在释放 b.mu 后 workerWG.Wait()，
+	// 避免持锁等待卡在慢 transport.Publish 的 worker、长时间阻塞其他拿锁者。
 	return closeErr
 }
 
@@ -241,6 +260,14 @@ func (b *Bridge) enqueue(ctx context.Context, msg Message) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 快路径：队列有空位时立即入队，避免高吞吐下每条消息都分配 timer。
+	select {
+	case b.outbound <- msg:
+		b.counters.outboundQueued.Add(1)
+		return
+	default:
+	}
+
 	timer := time.NewTimer(b.options.enqueueTimeout)
 	defer timer.Stop()
 	select {
@@ -273,7 +300,9 @@ func (b *Bridge) publishWorker() {
 func (b *Bridge) publishOutbound(msg Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), b.options.publishTimeout)
 	defer cancel()
-	if err := b.transport.Publish(ctx, msg.EnsureDefaults(b.options.nodeID)); err != nil {
+	// 出站消息由 Bridge 自产、独占 Payload/Headers，就地补默认值即可，无需 EnsureDefaults 的深拷贝。
+	msg.ensureDefaultsInPlace(b.options.nodeID)
+	if err := b.transport.Publish(ctx, msg); err != nil {
 		b.counters.transportErrors.Add(1)
 		b.report(StageTransportPublish, msg.Topic, msg.ID, err)
 		return
@@ -296,12 +325,27 @@ func (b *Bridge) handleRemote(ctx context.Context, msg Message) error {
 	}
 	payload, err := b.options.codec.Decode(ctx, msg)
 	if err != nil {
+		// 撤销去重标记：decode 可能是暂时性失败（如依赖外部 schema registry），
+		// 返回 err 让 transport 重投时，同一 ID 才能再次进入投递路径，
+		// 否则会被 seen() 判重永久丢弃。
+		if b.seen != nil {
+			b.seen.forget(msg.ID)
+		}
 		b.counters.decodeErrors.Add(1)
 		b.report(StageDecode, msg.Topic, msg.ID, err)
 		return err
 	}
-	remoteCtx := markRemoteContext(ctx, msg)
+	// 用 WithoutCancel 剥离 transport ctx 的取消信号，仅保留其 value（防回环依赖它）。
+	// PublishWithContext 是异步投递：入队即返回，handler 稍后在 loop 协程执行前会检查
+	// ctx.Err()。若沿用 transport ctx，broker 在 handleRemote 返回后 ack 并 cancel，
+	// 会使本地 handler 全部被跳过——远端消息静默丢失却已计成功并向 transport ack。
+	remoteCtx := markRemoteContext(context.WithoutCancel(ctx), msg)
 	if err := b.bus.PublishWithContext(remoteCtx, msg.Topic, payload); err != nil {
+		// 本地投递失败属暂时性故障（总线繁忙/排空/关闭）：撤销去重标记，
+		// 使 transport 重投的同一消息能再次进入投递路径，避免消息被静默判重丢弃。
+		if b.seen != nil {
+			b.seen.forget(msg.ID)
+		}
 		b.counters.localPublishErrors.Add(1)
 		b.report(StageLocalPublish, msg.Topic, msg.ID, err)
 		return err
@@ -340,6 +384,9 @@ func (b *Bridge) isClosed() bool {
 // 调用点均位于内部锁之外，因此这里同步调用 handler 并用 recover 隔离用户回调 panic。
 // 生产环境下 handler 仍应快速返回，耗时日志/告警建议自行投递到有界队列，避免拖慢
 // publish worker 或 transport 回调链路。
+//
+// 约束：禁止在 ErrorHandler 内调用 b.Close()——report 常在 publish worker 线程内触发，
+// 而 Close 会等待该 worker 退出，于是形成 worker 等待自身退出的自死锁。
 func (b *Bridge) report(stage ErrorStage, topic, messageID string, err error) {
 	if err == nil || b == nil || b.options.errorHandler == nil {
 		return

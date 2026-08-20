@@ -30,6 +30,7 @@
 //   - 防回环：使用 Message.Origin 和 context 标记防止消息循环。
 //   - 去重：基于时间窗口的 Message.ID 去重。
 //   - 异步出站：有界队列 + worker 模式，避免阻塞本地发布者。
+//   - 可选消费组：通过 WithConsumerGroup + ConsumerGroupTransport 映射 broker 原生竞争消费。
 //   - 能力声明：传输层特定特性（通配符、持久化、ACK、消费组、按键保序）
 //     通过 Capabilities 声明。
 //
@@ -42,6 +43,7 @@
 //   - 通过 Message.ID 时间窗口去重
 //   - 可配置超时的出站队列
 //   - 通过 ErrorHandler 的错误回调
+//   - 可选 ConsumerGroupTransport 消费组订阅扩展
 //   - 传输层能力声明（通配符、持久化、ACK、消费组、按键保序、请求-回复）
 //
 // 不保证：

@@ -19,6 +19,7 @@ type fakeTransport struct {
 	handlers      []TransportHandler
 	closed        bool
 	subscriptions int
+	groups        []string
 }
 
 func newFakeTransport() *fakeTransport {
@@ -42,6 +43,22 @@ func (f *fakeTransport) Subscribe(ctx context.Context, pattern string, handler T
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.handlers = append(f.handlers, handler)
+	f.subscriptions++
+	return fakeSubscription{closeFn: func() {
+		f.mu.Lock()
+		f.subscriptions--
+		f.mu.Unlock()
+	}}, nil
+}
+
+func (f *fakeTransport) SubscribeGroup(ctx context.Context, pattern string, group string, handler TransportHandler) (Subscription, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.handlers = append(f.handlers, handler)
+	f.groups = append(f.groups, group+":"+pattern)
 	f.subscriptions++
 	return fakeSubscription{closeFn: func() {
 		f.mu.Lock()
@@ -81,6 +98,12 @@ func (f *fakeTransport) lastPublished() Message {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.published[len(f.published)-1].Clone()
+}
+
+func (f *fakeTransport) subscribedGroups() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.groups...)
 }
 
 type fakeSubscription struct{ closeFn func() }
@@ -221,6 +244,41 @@ func TestBridgeValidatesTransportWildcardCapability(t *testing.T) {
 	defer bridge.Close()
 }
 
+func TestBridgeUsesConsumerGroupSubscription(t *testing.T) {
+	bus := eventbus.New()
+	defer bus.Close()
+	transport := newFakeTransport()
+	transport.capabilities = Capabilities{Wildcard: true, ConsumerGroup: true}
+
+	bridge, err := NewBridge(
+		bus,
+		transport,
+		WithNodeID("node-a"),
+		WithRemotePatterns("tasks.#"),
+		WithConsumerGroup("workers"),
+	)
+	require.NoError(t, err)
+	require.NoError(t, bridge.Start(context.Background()))
+	defer bridge.Close()
+
+	assert.Equal(t, []string{"workers:tasks.#"}, transport.subscribedGroups())
+}
+
+func TestBridgeRejectsConsumerGroupWhenUnsupported(t *testing.T) {
+	bus := eventbus.New()
+	defer bus.Close()
+	transport := newFakeTransport()
+
+	bridge, err := NewBridge(
+		bus,
+		transport,
+		WithNodeID("node-a"),
+		WithConsumerGroup("workers"),
+	)
+	require.NoError(t, err)
+	assert.ErrorIs(t, bridge.Start(context.Background()), ErrConsumerGroupUnsupported)
+}
+
 func TestBridgeCloseReleasesSubscriptionsAndOwnedTransport(t *testing.T) {
 	bus := eventbus.New()
 	defer bus.Close()
@@ -235,4 +293,33 @@ func TestBridgeCloseReleasesSubscriptionsAndOwnedTransport(t *testing.T) {
 	defer transport.mu.Unlock()
 	assert.True(t, transport.closed)
 	assert.Equal(t, 0, transport.subscriptions)
+}
+
+// TestBridgeRedeliversAfterLocalPublishFailure 验证本地投递失败后，同 ID 消息的重投
+// 不会被去重缓存误判为重复而丢弃（seen/forget 配对，保障 at-least-once 重投）。
+func TestBridgeRedeliversAfterLocalPublishFailure(t *testing.T) {
+	bus := eventbus.New()
+	transport := newFakeTransport()
+
+	bridge, err := NewBridge(bus, transport, WithNodeID("node-a"), WithRemotePatterns("retry.#"))
+	require.NoError(t, err)
+	require.NoError(t, bridge.Start(context.Background()))
+	defer bridge.Close()
+
+	data, _, err := JSONCodec{}.Encode(context.Background(), "retry.created", "payload")
+	require.NoError(t, err)
+
+	// 关闭本地总线，使 handleRemote 的 PublishWithContext 持续失败。
+	bus.Close()
+
+	msg := Message{ID: "r-1", Topic: "retry.created", Origin: "node-b", Payload: data}
+
+	// 第一次投递失败（总线已关闭）。
+	require.Error(t, transport.emit(context.Background(), msg))
+	// 第二次重投同一 ID：修复后应再次进入投递路径并再次失败，而非被判重静默吞掉。
+	require.Error(t, transport.emit(context.Background(), msg))
+
+	stats := bridge.Stats()
+	assert.Equal(t, uint64(0), stats.DuplicateDropped, "投递失败的消息重投不应被判重丢弃")
+	assert.Equal(t, uint64(2), stats.LocalPublishErrors, "两次重投都应进入本地投递路径")
 }
