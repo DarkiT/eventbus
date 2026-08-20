@@ -290,3 +290,28 @@ func TestMetricsTracer_LatencyMetrics_Separation(t *testing.T) {
 	assert.Equal(t, 2*time.Second, response["test.topic"]["max_latency"])
 	assert.Equal(t, int64(1), response["test.topic"]["sample_count"])
 }
+
+// TestMetricsTracer_TopicCapAndReset 验证统计 map 达上限后丢弃新主题、Reset 清空累积统计。
+func TestMetricsTracer_TopicCapAndReset(t *testing.T) {
+	tracer := NewMetricsTracer()
+	tracer.maxTopics = 2 // 收紧上限便于验证
+
+	tracer.OnSlowConsumer("t1", time.Second)
+	tracer.OnSlowConsumer("t2", time.Second)
+	tracer.OnSlowConsumer("t3", time.Second) // 超上限，应被丢弃
+
+	normal := tracer.GetLatencyMetrics()["normal"]
+	assert.NotNil(t, normal["t1"])
+	assert.NotNil(t, normal["t2"])
+	assert.Nil(t, normal["t3"], "超过上限的新主题不应被跟踪")
+
+	// 已跟踪主题仍可继续更新
+	tracer.OnSlowConsumer("t1", 2*time.Second)
+	assert.Equal(t, int64(2), tracer.GetLatencyMetrics()["normal"]["t1"]["sample_count"])
+
+	// Reset 清空累积统计与全局计数
+	tracer.OnPublish("t1", "p", PublishMetadata{})
+	tracer.Reset()
+	assert.Empty(t, tracer.GetLatencyMetrics()["normal"])
+	assert.Equal(t, int64(0), tracer.GetMetrics()["message_count"])
+}

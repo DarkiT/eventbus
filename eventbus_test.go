@@ -27,7 +27,7 @@ func Test_newChannel(t *testing.T) {
 	assert.NotNil(t, ch.channel)
 	assert.Equal(t, "test_topic", ch.topic)
 	assert.NotNil(t, ch.stopCh)
-	assert.NotNil(t, ch.handlers)
+	assert.Empty(t, ch.loadHandlers())
 	ch.close()
 
 	bufferedCh := newChannel("test_topic", 100, bus)
@@ -36,7 +36,7 @@ func Test_newChannel(t *testing.T) {
 	assert.Equal(t, 100, cap(bufferedCh.channel))
 	assert.Equal(t, "test_topic", bufferedCh.topic)
 	assert.NotNil(t, bufferedCh.stopCh)
-	assert.NotNil(t, bufferedCh.handlers)
+	assert.Empty(t, bufferedCh.loadHandlers())
 	bufferedCh.close()
 
 	bufferedZeroCh := newChannel("test_topic", 0, bus)
@@ -44,7 +44,7 @@ func Test_newChannel(t *testing.T) {
 	assert.NotNil(t, bufferedZeroCh.channel)
 	assert.Equal(t, "test_topic", bufferedZeroCh.topic)
 	assert.NotNil(t, bufferedZeroCh.stopCh)
-	assert.NotNil(t, bufferedZeroCh.handlers)
+	assert.Empty(t, bufferedZeroCh.loadHandlers())
 	bufferedZeroCh.close()
 }
 
@@ -93,7 +93,7 @@ func Test_channelClose(t *testing.T) {
 	err := ch.subscribe(busHandlerOne)
 	assert.Nil(t, err)
 	ch.close()
-	assert.Equal(t, 0, len(ch.handlers))
+	assert.Equal(t, 0, len(ch.loadHandlers()))
 	ch.close()
 }
 
@@ -184,6 +184,30 @@ func Test_NewWithBuffer(t *testing.T) {
 	assert.Equal(t, -1, busDefault.bufferSize)
 	assert.NotNil(t, busDefault.channels)
 	busDefault.Close()
+}
+
+func TestCalculateDefaultBufferSize(t *testing.T) {
+	tests := []struct {
+		name        string
+		parallelism int
+		want        int
+	}{
+		{name: "非法并行度使用最小值", parallelism: 0, want: minDefaultBufferSize},
+		{name: "单核使用最小值", parallelism: 1, want: minDefaultBufferSize},
+		{name: "四核刚好达到最小值", parallelism: 4, want: minDefaultBufferSize},
+		{name: "八核按比例计算", parallelism: 8, want: 512},
+		{name: "六十四核达到最大值", parallelism: 64, want: maxDefaultBufferSize},
+		{name: "高核机器限制最大值", parallelism: 384, want: maxDefaultBufferSize},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, calculateDefaultBufferSize(tt.parallelism))
+		})
+	}
+
+	assert.GreaterOrEqual(t, defaultBufferSize, minDefaultBufferSize)
+	assert.LessOrEqual(t, defaultBufferSize, maxDefaultBufferSize)
 }
 
 func Test_EventBusSubscribe(t *testing.T) {
@@ -1173,6 +1197,72 @@ func TestUnsubscribeAll_AllowsResubscribeWildcardTopic(t *testing.T) {
 	require.NoError(t, bus.Subscribe("user.*", handler))
 	require.NoError(t, bus.PublishSync("user.created", "payload"))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&count))
+}
+
+func TestEventBusSubscribeWithOptionsAndUnsubscribeByID(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+
+	var count atomic.Int32
+	handler := func(topic string, payload any) {
+		assert.Equal(t, "options.topic", topic)
+		assert.Equal(t, "payload", payload)
+		count.Add(1)
+	}
+
+	require.NoError(t, bus.SubscribeWithOptions(
+		"options.topic",
+		handler,
+		WithHandlerID("stable-handler"),
+		WithPriority(10),
+	))
+	err := bus.SubscribeWithOptions("options.topic", func(string, any) {}, WithHandlerID("stable-handler"))
+	require.ErrorIs(t, err, ErrDuplicateHandler)
+
+	require.NoError(t, bus.PublishSync("options.topic", "payload"))
+	assert.Equal(t, int32(1), count.Load())
+
+	require.NoError(t, bus.UnsubscribeByID("options.topic", "stable-handler"))
+	require.NoError(t, bus.PublishSync("options.topic", "payload"))
+	assert.Equal(t, int32(1), count.Load())
+	assert.ErrorIs(t, bus.UnsubscribeByID("options.topic", "stable-handler"), ErrNoSubscriber)
+	assert.Equal(t, 0, bus.channels.Len())
+}
+
+func TestEventBusSubscribeWithOptionsContextHandler(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+
+	type contextKey struct{}
+	ctx := context.WithValue(context.Background(), contextKey{}, "trace-1")
+	received := make(chan string, 1)
+
+	require.NoError(t, bus.SubscribeWithOptions(
+		"options.ctx",
+		func(ctx context.Context, topic string, payload any) {
+			received <- ctx.Value(contextKey{}).(string)
+		},
+		WithHandlerID("ctx-handler"),
+	))
+
+	require.NoError(t, bus.PublishSyncWithContext(ctx, "options.ctx", "payload"))
+	assert.Equal(t, "trace-1", <-received)
+	require.NoError(t, bus.UnsubscribeByID("options.ctx", "ctx-handler"))
+}
+
+func TestEventBusGetTopicsByPrefix(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+
+	handler := func(string, any) {}
+	require.NoError(t, bus.Subscribe("order.created", handler))
+	require.NoError(t, bus.Subscribe("order/paid", handler))
+	require.NoError(t, bus.Subscribe("user.created", handler))
+	require.NoError(t, bus.Subscribe("order.#", handler))
+
+	assert.Equal(t, []string{"order.#", "order.created", "order.paid"}, bus.GetTopicsByPrefix("order"))
+	assert.Equal(t, []string{"order.paid"}, bus.GetTopicsByPrefix("order/pa"))
+	assert.Empty(t, bus.GetTopicsByPrefix("missing"))
 }
 
 func TestSubscribeWithFilter_CanUnsubscribeOriginalHandler(t *testing.T) {

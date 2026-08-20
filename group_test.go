@@ -2,10 +2,12 @@ package eventbus
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTopicGroup(t *testing.T) {
@@ -36,6 +38,28 @@ func TestTopicGroup(t *testing.T) {
 	// 测试取消订阅
 	err = group.Unsubscribe("room1", handler)
 	assert.NoError(t, err)
+}
+
+func TestTopicGroupSubscribeWithOptionsAndPrefixQuery(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+	group := bus.NewGroup("tenant-a")
+
+	var count int32
+	require.NoError(t, group.SubscribeWithOptions(
+		"orders.created",
+		func(string, any) { atomic.AddInt32(&count, 1) },
+		WithHandlerID("tenant-order-handler"),
+	))
+	require.NoError(t, group.Subscribe("orders.paid", func(string, any) {}))
+
+	assert.Equal(t, []string{"tenant-a.orders.created", "tenant-a.orders.paid"}, group.GetTopicsByPrefix("orders"))
+	require.NoError(t, group.PublishSync("orders.created", "payload"))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&count))
+
+	require.NoError(t, group.UnsubscribeByID("orders.created", "tenant-order-handler"))
+	require.NoError(t, group.PublishSync("orders.created", "payload"))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&count))
 }
 
 func TestNormalizeTopic(t *testing.T) {
@@ -119,7 +143,7 @@ func TestWildcardMatching(t *testing.T) {
 	}
 }
 
-func TestTopicSeparators(t *testing.T) {
+func TestTopicSeparatorNormalization(t *testing.T) {
 	bus := New()
 	var received string
 	var mu sync.RWMutex
@@ -352,4 +376,22 @@ func TestMQTTWildcardIntegration(t *testing.T) {
 				"模式 %s 应该匹配主题 %s", expectedPattern, tc.topic)
 		}
 	}
+}
+
+// TestNewSubGroupInvalidPrefixReturnsNil 验证子组前缀非法时返回 nil，
+// 而非静默回退父前缀导致命名空间隔离失效。
+func TestNewSubGroupInvalidPrefixReturnsNil(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+
+	parent := bus.NewGroup("tenant")
+
+	// 非法子前缀（# 不在末尾）：必须返回 nil，而非塌缩为父前缀 "tenant"
+	sub := parent.NewSubGroup("bad.#.seg")
+	assert.Nil(t, sub, "非法子前缀应返回 nil，避免前缀塌缩破坏隔离")
+
+	// 合法子前缀正常拼接
+	ok := parent.NewSubGroup("orders")
+	require.NotNil(t, ok)
+	assert.Equal(t, "tenant.orders", ok.Prefix())
 }

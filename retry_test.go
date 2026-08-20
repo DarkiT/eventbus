@@ -164,6 +164,34 @@ func TestSubscribeReliableSyncContextCancelInterruptsRetry(t *testing.T) {
 	assert.GreaterOrEqual(t, attempts.Load(), int32(1))
 }
 
+// TestSubscribeReliableCanceledDoesNotDeadLetter 验证调用方 ctx 取消不触发死信回调
+// （取消是调用方主动放弃，而非投递失败，不应污染死信告警）。
+func TestSubscribeReliableCanceledDoesNotDeadLetter(t *testing.T) {
+	bus := New(8)
+	defer bus.Close()
+
+	var dlqCalled atomic.Bool
+	require.NoError(t, bus.SubscribeReliable(
+		"reliable.cancel.dlq",
+		func(ctx context.Context, topic string, payload any) error {
+			return errors.New("fail")
+		},
+		WithMaxAttempts(20),
+		WithBackoff(ConstantBackoff(50*time.Millisecond)),
+		WithDeadLetter(func(topic string, payload any, err error) {
+			dlqCalled.Store(true)
+		}),
+	))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_ = bus.PublishSyncWithContext(ctx, "reliable.cancel.dlq", 1)
+
+	// 给潜在的死信回调留出触发时间，确认其不被调用
+	time.Sleep(60 * time.Millisecond)
+	assert.False(t, dlqCalled.Load(), "ctx 取消不应触发死信回调")
+}
+
 // TestSubscribeReliableDefaultConfig 验证零配置即获得安全默认。
 func TestSubscribeReliableDefaultConfig(t *testing.T) {
 	cfg := applyRetryOptions(nil)

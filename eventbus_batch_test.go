@@ -296,3 +296,29 @@ func TestPublishBatchSync_PreservesOriginalTopicPerMessage(t *testing.T) {
 	assert.Equal(t, 2, res.SuccessCount)
 	assert.Equal(t, []string{"user/created", "user.created"}, topics)
 }
+
+// TestPublishBatch_ResponseOnlyTopicReportsNoSubscriber 验证仅有响应式订阅的主题在批量发布下
+// 得到 ErrNoSubscriber（batch 只投普通处理器），并可用 HasHandlers/HasSubscribers 区分口径。
+func TestPublishBatch_ResponseOnlyTopicReportsNoSubscriber(t *testing.T) {
+	bus := New()
+	defer bus.Close()
+
+	require.NoError(t, bus.SubscribeWithResponse("resp.only", func(topic string, payload any) (any, error) {
+		return payload, nil
+	}))
+
+	// 口径区分：有响应式订阅者，但无可接收批量投递的普通处理器
+	assert.True(t, bus.HasSubscribers("resp.only"), "响应式订阅应被 HasSubscribers 记为有订阅者")
+	assert.False(t, bus.HasHandlers("resp.only"), "响应式订阅不提供普通处理器")
+
+	res, err := bus.PublishBatchSync([]BatchMessage{{Topic: "resp.only", Payload: 1}})
+	assert.Error(t, err)
+	assert.Equal(t, ErrNoSubscriber, res.FirstError)
+
+	// 补充普通订阅后，HasHandlers 为真且批量投递成功
+	require.NoError(t, bus.Subscribe("resp.only", func(topic string, payload any) {}))
+	assert.True(t, bus.HasHandlers("resp.only"))
+	res, err = bus.PublishBatchSync([]BatchMessage{{Topic: "resp.only", Payload: 2}})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, res.SuccessCount)
+}

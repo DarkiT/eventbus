@@ -1,163 +1,114 @@
 package eventbus
 
 import (
-	"fmt"
-	"math/rand"
-	"reflect"
+	"strconv"
 	"testing"
 )
 
-// 数据类型定义
-var (
-	benchIntSame    = 42
-	benchIntSeq     = make([]int, 0, 1024)
-	benchStrSame    = "constant-string"
-	benchStrSeq     = make([]string, 0, 1024)
-	benchStructSame = sampleStruct{A: 1, B: "x", C: []int{1, 2, 3}}
-	benchStructSeq  = make([]sampleStruct, 0, 1024)
-	benchSliceSame  = []int{1, 2, 3, 4, 5}
-	benchSliceSeq   = make([][]int, 0, 1024)
-)
+// 本文件为 cowMap（sync.Map 背板的并发主题表）的基准套件，覆盖写放大规模化、
+// 读热路径、退订与混合读写，用于守护性能回归。
 
-func init() {
-	for i := range 1024 {
-		benchIntSeq = append(benchIntSeq, i)
-		benchStrSeq = append(benchStrSeq, fmt.Sprintf("str-%d", i))
-		benchStructSeq = append(benchStructSeq, sampleStruct{A: i, B: fmt.Sprintf("str-%d", i), C: []int{i, i + 1}})
-		benchSliceSeq = append(benchSliceSeq, []int{i, i + 1, i + 2})
+// benchChannel 构造一个不启动 loop 的裸 channel 指针，仅作 map value 占位，
+// 使基准聚焦于 map 本身的读写成本，而非 channel 创建（会起 goroutine）。
+func benchChannel(topic string) *channel { return &channel{topic: topic} }
+
+// benchKeys 预生成 n 个不同的 topic key，避免基准中混入字符串拼接开销。
+func benchKeys(n int) []string {
+	ks := make([]string, n)
+	for i := range ks {
+		ks[i] = "topic-" + strconv.Itoa(i)
+	}
+	return ks
+}
+
+// --- 写放大：从空注册 N 个 topic 的总成本（sync.Map 应为 O(N)，而非旧 CoW 的 O(N^2)）---
+
+func benchSubscribeN(b *testing.B, n int) {
+	b.ReportAllocs()
+	keys := benchKeys(n)
+	val := benchChannel("v")
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		m := newCowMap[string, *channel]()
+		for i := range n {
+			m.LoadOrStore(keys[i], val)
+		}
 	}
 }
 
-// sampleStruct 同时包含可比较与不可比较字段
-// 切片字段使其整体不可比较，需要 reflect.DeepEqual
-// 注意：保持数据量小以避免基准开销被数据构造主导
-// 中文注释解释意图，便于维护
+func BenchmarkCowMap_SubscribeN_100(b *testing.B)  { benchSubscribeN(b, 100) }
+func BenchmarkCowMap_SubscribeN_1000(b *testing.B) { benchSubscribeN(b, 1000) }
+func BenchmarkCowMap_SubscribeN_5000(b *testing.B) { benchSubscribeN(b, 5000) }
 
-type sampleStruct struct {
-	A int
-	B string
-	C []int
-}
+// --- 读热路径：并发 Load（发布侧每条消息都要定位 channel，最热路径）---
 
-// --- 基准公共逻辑 ---
-
-type writeCase struct {
-	name   string
-	keyFmt string
-	values []any
-}
-
-// runBench 复用核心逻辑，减少重复
-func runBench(b *testing.B, enableValuesEqual bool, cases []writeCase) {
-	b.Helper()
-	cm := newCowMapWithEqual(enableValuesEqual)
-
-	for _, c := range cases {
-		b.Run(c.name, func(b *testing.B) {
-			b.ReportAllocs()
-			// 预热：写入初值，确保「相同值」场景命中 valuesEqual
-			if len(c.values) > 0 {
-				cm.Store(c.keyFmt, c.values[0])
-			}
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				v := c.values[i%len(c.values)]
-				cm.Store(c.keyFmt, v)
-			}
-		})
-	}
-}
-
-// --- 4 组基准 ---
-
-func BenchmarkStoreWithValuesEqual_SameValue(b *testing.B) {
-	runBench(b, true, []writeCase{
-		{name: "int", keyFmt: "k-int", values: []any{benchIntSame}},
-		{name: "string", keyFmt: "k-str", values: []any{benchStrSame}},
-		{name: "struct", keyFmt: "k-struct", values: []any{benchStructSame}},
-		{name: "slice", keyFmt: "k-slice", values: []any{benchSliceSame}},
-	})
-}
-
-func BenchmarkStoreWithValuesEqual_DiffValue(b *testing.B) {
-	runBench(b, true, []writeCase{
-		{name: "int", keyFmt: "k-int", values: toInterfaces(benchIntSeq)},
-		{name: "string", keyFmt: "k-str", values: toInterfaces(benchStrSeq)},
-		{name: "struct", keyFmt: "k-struct", values: toInterfaces(benchStructSeq)},
-		{name: "slice", keyFmt: "k-slice", values: toInterfaces(benchSliceSeq)},
-	})
-}
-
-func BenchmarkStoreWithoutValuesEqual_SameValue(b *testing.B) {
-	runBench(b, false, []writeCase{
-		{name: "int", keyFmt: "k-int", values: []any{benchIntSame}},
-		{name: "string", keyFmt: "k-str", values: []any{benchStrSame}},
-		{name: "struct", keyFmt: "k-struct", values: []any{benchStructSame}},
-		{name: "slice", keyFmt: "k-slice", values: []any{benchSliceSame}},
-	})
-}
-
-func BenchmarkStoreWithoutValuesEqual_DiffValue(b *testing.B) {
-	runBench(b, false, []writeCase{
-		{name: "int", keyFmt: "k-int", values: toInterfaces(benchIntSeq)},
-		{name: "string", keyFmt: "k-str", values: toInterfaces(benchStrSeq)},
-		{name: "struct", keyFmt: "k-struct", values: toInterfaces(benchStructSeq)},
-		{name: "slice", keyFmt: "k-slice", values: toInterfaces(benchSliceSeq)},
-	})
-}
-
-// --- 辅助函数 ---
-
-func toInterfaces[T any](vals []T) []any {
-	out := make([]any, len(vals))
-	for i := range vals {
-		out[i] = vals[i]
-	}
-	return out
-}
-
-// 确保编译器不优化掉值生成逻辑
-var sink any
-
-func Benchmark_valuesEqual_raw(b *testing.B) {
-	pairs := []struct{ a, b any }{
-		{benchIntSame, benchIntSame},
-		{benchStrSame, benchStrSame},
-		{benchStructSame, benchStructSame},
-		{benchSliceSame, benchSliceSame},
+func BenchmarkCowMap_LoadHotParallel(b *testing.B) {
+	m := newCowMap[string, *channel]()
+	keys := benchKeys(1024)
+	val := benchChannel("v")
+	for _, k := range keys {
+		m.Store(k, val)
 	}
 	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		var last *channel // goroutine 本地累积，避免并发写全局变量造成伪共享
+		for pb.Next() {
+			if v, ok := m.Load(keys[i&1023]); ok {
+				last = v
+			}
+			i++
+		}
+		_ = last // Load 为真实方法调用不会被消除，仅需持有结果
+	})
+}
+
+// --- 退订：CompareAndDelete 单次成本（sync.Map 原生 CAS，O(1)、无整表复制）---
+// 在稳定的 1000 元素 map 上循环「删除→复原」，避免每轮重建 map 导致 b.N 爆炸。
+// 测得为 CompareAndDelete + Store 一对的成本，二者均为 O(1)，与 map 规模无关。
+
+func BenchmarkCowMap_CompareAndDelete_1000(b *testing.B) {
+	const n = 1000
+	keys := benchKeys(n)
+	val := benchChannel("v")
+	m := newCowMap[string, *channel]()
+	for i := range n {
+		m.Store(keys[i], val)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		p := pairs[i%len(pairs)]
-		sink = valuesEqual(p.a, p.b)
+		k := keys[i%n]
+		m.CompareAndDelete(k, val)
+		m.Store(k, val) // 复原，保持 map 规模稳定
 	}
 }
 
-// 确保不可比较类型调用 reflect.DeepEqual
-func Test_valuesEqual_struct_slice(t *testing.T) {
-	if !valuesEqual(benchStructSame, benchStructSame) {
-		t.Fatalf("struct should equal")
-	}
-	if !valuesEqual(benchSliceSame, benchSliceSame) {
-		t.Fatalf("slice should equal")
-	}
-	// 不同值应判定不相等
-	if valuesEqual(benchStructSame, benchStructSeq[1]) {
-		t.Fatalf("struct should not equal")
-	}
-	if valuesEqual(benchSliceSame, benchSliceSeq[1]) {
-		t.Fatalf("slice should not equal")
-	}
-	// 类型不同直接 false
-	if valuesEqual(benchIntSame, benchStrSame) {
-		t.Fatalf("different type should not equal")
-	}
-}
+// --- 混合读写：绝大多数读、少量写，贴近真实 pub/sub 负载 ---
 
-// 避免静态未使用告警
-func Test_noopt(t *testing.T) {
-	sink = rand.Int()
-	if reflect.ValueOf(sink).IsZero() { // 始终为 false，仅防优化
-		t.Fatal("should not happen")
+func BenchmarkCowMap_MixedReadWriteParallel(b *testing.B) {
+	m := newCowMap[string, *channel]()
+	keys := benchKeys(1024)
+	val := benchChannel("v")
+	for _, k := range keys {
+		m.Store(k, val)
 	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		var last *channel // goroutine 本地累积，避免伪共享
+		for pb.Next() {
+			k := keys[i&1023]
+			// 约 1/16 为写（订阅/退订），其余为读（发布定位）
+			if i&15 == 0 {
+				m.LoadOrStore(k, val)
+			} else if v, ok := m.Load(k); ok {
+				last = v
+			}
+			i++
+		}
+		_ = last
+	})
 }

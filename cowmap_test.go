@@ -11,12 +11,12 @@ import (
 )
 
 func Test_newCowMap(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	assert.NotNil(t, m)
 }
 
 func Test_CowMapLoad(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -24,16 +24,16 @@ func Test_CowMapLoad(t *testing.T) {
 	for i := range 100 {
 		val, ok := m.Load(i)
 		assert.True(t, ok)
-		assert.Equal(t, strconv.Itoa(i), val.(string))
+		assert.Equal(t, strconv.Itoa(i), val)
 	}
 
 	val, ok := m.Load(999999)
 	assert.False(t, ok)
-	assert.Equal(t, nil, val)
+	assert.Equal(t, "", val) // 泛型 V=string，未命中返回零值 ""
 }
 
 func Test_CowMapStore(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -42,7 +42,7 @@ func Test_CowMapStore(t *testing.T) {
 }
 
 func Test_CowMapDelete(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -54,18 +54,18 @@ func Test_CowMapDelete(t *testing.T) {
 	for i := range 50 {
 		val, ok := m.Load(i)
 		assert.False(t, ok)
-		assert.Equal(t, nil, val)
+		assert.Equal(t, "", val)
 	}
 
 	for i := 50; i < 100; i++ {
 		val, ok := m.Load(i)
 		assert.True(t, ok)
-		assert.Equal(t, strconv.Itoa(i), val.(string))
+		assert.Equal(t, strconv.Itoa(i), val)
 	}
 }
 
 func Test_CowMapClear(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -75,7 +75,7 @@ func Test_CowMapClear(t *testing.T) {
 }
 
 func Test_CowMapStoreUncomparable(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[string, any]()
 	slice := []int{1, 2, 3}
 
 	require.NotPanics(t, func() {
@@ -97,7 +97,7 @@ func Test_CowMapStoreUncomparable(t *testing.T) {
 }
 
 func Test_CowMapLen(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -105,15 +105,15 @@ func Test_CowMapLen(t *testing.T) {
 }
 
 func Test_CowMapRange(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	expert := make([]bool, 100)
 
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
-	m.Range(func(key any, value any) bool {
-		if value.(string) == strconv.Itoa(key.(int)) {
-			expert[key.(int)] = true
+	m.Range(func(key int, value string) bool {
+		if value == strconv.Itoa(key) {
+			expert[key] = true
 		}
 		return true
 	})
@@ -124,7 +124,7 @@ func Test_CowMapRange(t *testing.T) {
 }
 
 func Test_CowMapRangeStop(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	results := make([]bool, 100)
 
 	for i := range 100 {
@@ -132,15 +132,15 @@ func Test_CowMapRangeStop(t *testing.T) {
 	}
 
 	count := 0
-	m.Range(func(key any, value any) bool {
+	m.Range(func(key int, value string) bool {
 		// only range ten elements and then stop range
 		if count >= 10 {
 			return false
 		}
 
 		count++
-		if value.(string) == strconv.Itoa(key.(int)) {
-			results[key.(int)] = true
+		if value == strconv.Itoa(key) {
+			results[key] = true
 		}
 		return true
 	})
@@ -155,7 +155,7 @@ func Test_CowMapRangeStop(t *testing.T) {
 }
 
 func Test_CowMapConcurrentLoadPanic(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	assert.NotPanics(t, func() {
 		for range 100 {
 			go func() {
@@ -168,7 +168,7 @@ func Test_CowMapConcurrentLoadPanic(t *testing.T) {
 }
 
 func Test_CowMapConcurrentStorePanic(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, string]()
 	for i := range 100 {
 		m.Store(i, strconv.Itoa(i))
 	}
@@ -185,7 +185,7 @@ func Test_CowMapConcurrentStorePanic(t *testing.T) {
 }
 
 func Test_CowMapStoreOrLoadConcurrent(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, int]()
 	for i := range 100 {
 		m.Store(i, i)
 	}
@@ -222,7 +222,7 @@ func Test_CowMapStoreOrLoadConcurrent(t *testing.T) {
 }
 
 func Test_CowMapStoreAndLoadConcurrent(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[int, int]()
 	for i := range 100 {
 		m.Store(i, i)
 	}
@@ -261,14 +261,14 @@ func Test_CowMapStoreAndLoadConcurrent(t *testing.T) {
 }
 
 func Test_CowMapLoadOrStoreConcurrentSingleCreation(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[string, int]()
 
 	const goroutines = 200
 	start := make(chan struct{})
 	var created int64
-	var first any
+	var first int
 
-	results := make(chan any, goroutines)
+	results := make(chan int, goroutines)
 	flags := make(chan bool, goroutines)
 
 	var wg sync.WaitGroup
@@ -313,7 +313,7 @@ func Test_CowMapLoadOrStoreConcurrentSingleCreation(t *testing.T) {
 }
 
 func Test_CowMapLoadOrStoreExistingValue(t *testing.T) {
-	m := newCowMap()
+	m := newCowMap[string, string]()
 	m.Store("key", "value1")
 
 	actual, loaded := m.LoadOrStore("key", "value2")
