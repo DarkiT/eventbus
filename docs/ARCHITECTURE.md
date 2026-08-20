@@ -493,7 +493,7 @@ defer cancel()
 err := bus.PublishSyncWithContext(ctx, topic, payload)
 
 // 异步发布：仅投递前检查 Context
-err := bus.PublishAsyncWithContext(ctx, topic, payload)
+err := bus.PublishWithContext(ctx, topic, payload)
 ```
 
 ### 4. 资源清理

@@ -104,6 +104,7 @@ type Transport interface {
 - `WithRemotePatterns(patterns ...string)` - 设置 Transport 订阅的远端 topic 模式
 - `WithOutboundBuffer(size int)` - 设置出站队列容量（默认：1024）
 - `WithOutboundWorkers(workers int)` - 设置发布 worker 数量（默认：1）
+- `WithConsumerGroup(group string)` - 使用 broker 原生消费组订阅远端消息
 - `WithPublishTimeout(timeout time.Duration)` - 设置发布超时（默认：5s）
 - `WithEnqueueTimeout(timeout time.Duration)` - 设置入队超时（默认：1s）
 - `WithDedup(ttl time.Duration, maxEntries int)` - 启用去重窗口
@@ -120,6 +121,7 @@ type Transport interface {
 - 通过 Message.ID 时间窗口去重
 - 出站队列与可配置超时
 - 错误回调
+- 可选消费组订阅扩展：`WithConsumerGroup` + `ConsumerGroupTransport`
 - Transport 能力声明（通配符、持久化、ACK、消费组、按键保序、请求-回复）
 
 ### 不保证的能力
@@ -130,7 +132,9 @@ type Transport interface {
 - exactly-once 投递
 - Broker 持久化与 ACK 语义一致性
 
-如需消费组、有序投递或 exactly-once 语义，请使用在其 broker 上提供这些特性的 Transport 实现。
+如需消费组，请让 Transport 同时声明 `Capabilities.ConsumerGroup=true` 并实现
+`ConsumerGroupTransport.SubscribeGroup`，然后在 Bridge 上配置 `WithConsumerGroup("group-name")`。
+有序投递或 exactly-once 语义仍需使用在其 broker 上提供这些特性的 Transport 实现。
 
 ## Codec 实现
 

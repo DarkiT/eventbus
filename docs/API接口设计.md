@@ -62,6 +62,9 @@ func (e *EventBus) Subscribe(topic string, handler any) error
 // SubscribeWithPriority 带优先级订阅
 func (e *EventBus) SubscribeWithPriority(topic string, handler any, priority int) error
 
+// SubscribeWithOptions 使用订阅选项，支持稳定处理器 ID 与优先级
+func (e *EventBus) SubscribeWithOptions(topic string, handler any, opts ...SubscribeOption) error
+
 // SubscribeOnce 一次性订阅，处理器仅执行一次后自动退订
 func (e *EventBus) SubscribeOnce(topic string, handler any) error
 
@@ -83,6 +86,9 @@ func (e *EventBus) SubscribeWithResponseContext(topic string, handler ResponseHa
 // Unsubscribe 取消订阅
 func (e *EventBus) Unsubscribe(topic string, handler any) error
 
+// UnsubscribeByID 通过稳定处理器 ID 取消订阅
+func (e *EventBus) UnsubscribeByID(topic string, handlerID string) error
+
 // UnsubscribeAll 取消主题的所有订阅
 func (e *EventBus) UnsubscribeAll(topic string) error
 ```
@@ -92,7 +98,8 @@ func (e *EventBus) UnsubscribeAll(topic string) error
 - 普通订阅处理器签名固定为 `(topic string, payload any)`（可选附加 context）
 - 响应式处理器需要返回 `(any, error)`，便于同步发布聚合结果
 - 优先级数值越大，优先级越高
-- 取消订阅需要传入相同的处理器函数引用
+- 闭包处理器可通过 `SubscribeWithOptions(..., WithHandlerID("id"))` 和 `UnsubscribeByID` 优雅退订
+- 传统取消订阅需要传入相同的处理器函数引用
 
 #### 发布接口
 ```go
@@ -104,9 +111,6 @@ func (e *EventBus) PublishSync(topic string, payload any) error
 
 // PublishWithContext 带上下文异步发布
 func (e *EventBus) PublishWithContext(ctx context.Context, topic string, payload any) error
-
-// PublishAsyncWithContext 带上下文异步发布（显式）
-func (e *EventBus) PublishAsyncWithContext(ctx context.Context, topic string, payload any) error
 
 // PublishSyncWithContext 带上下文同步发布
 func (e *EventBus) PublishSyncWithContext(ctx context.Context, topic string, payload any) error
@@ -133,7 +137,7 @@ func (e *EventBus) PublishSyncAnyValueWithContext(ctx context.Context, topic str
 **设计说明**:
 - `Publish` 异步非阻塞发布，适合高并发场景
 - `PublishSync` 同步阻塞发布，适合需要即时反馈的场景
-- `PublishWithContext`/`PublishAsyncWithContext` 在投递前尊重 `ctx`（超时/取消），处理器会异步执行
+- `PublishWithContext` 在投递前尊重 `ctx`（超时/取消），处理器会异步执行
 - `PublishSyncWithContext` 在整个处理链中尊重 `ctx`，适合需要可取消的同步工作流
 - 响应式同步接口汇总多个处理器返回值；当 `ctx` 未带超时时，会自动叠加默认超时（5 秒）以避免无限等待
 - `PublishSyncAny` 返回完整 `SyncResult`；若要真正首个成功即返回，请使用 `PublishSyncAnyValue` 变体
@@ -166,6 +170,9 @@ func (e *EventBus) GetStats() map[string]interface{}
 
 // GetTopics 返回所有已注册的主题列表
 func (e *EventBus) GetTopics() []string
+
+// GetTopicsByPrefix 按前缀返回已注册主题列表
+func (e *EventBus) GetTopicsByPrefix(prefix string) []string
 
 // GetSubscriberCount 返回指定主题的订阅者数量
 func (e *EventBus) GetSubscriberCount(topic string) (int, error)
@@ -340,6 +347,26 @@ for topic, stat := range stats {
 middleware.Reset()
 ```
 
+#### DataKeyTracker 数据键观测
+```go
+// NewDataKeyTracker 创建可选数据键观测中间件
+func NewDataKeyTracker(opts ...DataKeyTrackerOption) *DataKeyTracker
+
+// WithDataKeyTrackerLimits 设置 topic/key 跟踪上限
+func WithDataKeyTrackerLimits(maxTopics, maxKeysPerTopic int) DataKeyTrackerOption
+
+// ListDataKeys 查询指定 topic 已观测到的 map payload 字符串 key
+func (t *DataKeyTracker) ListDataKeys(topic string) []string
+
+// Snapshot 返回 topic -> keys 快照
+func (t *DataKeyTracker) Snapshot() map[string][]string
+```
+
+**设计说明**:
+- `DataKeyTracker` 实现中间件接口，需显式 `bus.Use(tracker)` 后才启用
+- 默认限制 4096 个 topic、每个 topic 128 个 key，避免高基数事件导致内存无界增长
+- 只记录 map payload 的字符串 key，不修改 payload
+
 #### EventTracer 事件追踪接口
 ```go
 // EventTracer 定义事件追踪接口
@@ -360,14 +387,17 @@ type EventTracer interface {
 // 全局单例函数，简化使用
 func Subscribe(topic string, handler any) error
 func SubscribeWithPriority(topic string, handler any, priority int) error
+func SubscribeWithOptions(topic string, handler any, opts ...SubscribeOption) error
 func SubscribeWithResponse(topic string, handler ResponseHandler) error
 func SubscribeWithResponseContext(topic string, handler ResponseHandlerWithContext) error
 func Unsubscribe(topic string, handler any) error
+func UnsubscribeByID(topic string, handlerID string) error
 func UnsubscribeAll(topic string) error
 func Publish(topic string, payload any) error
 func PublishSync(topic string, payload any) error
 func PublishSyncAll(topic string, payload any) (*SyncResult, error)
 func PublishSyncAny(topic string, payload any) (*SyncResult, error)
+func GetTopicsByPrefix(prefix string) []string
 func PublishWithContext(ctx context.Context, topic string, payload any) error
 func PublishSyncWithContext(ctx context.Context, topic string, payload any) error
 func PublishSyncAllWithContext(ctx context.Context, topic string, payload any) (*SyncResult, error)
