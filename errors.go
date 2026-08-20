@@ -44,6 +44,13 @@ var (
 
 	// ErrDuplicateHandler 当处理器 ID 重复时返回
 	ErrDuplicateHandler = errors.New("duplicate handler ID")
+
+	// ErrInvalidHandlerID 当处理器 ID 为空或非法时返回
+	ErrInvalidHandlerID = errors.New("invalid handler ID")
+
+	// ErrNilGroup 当在 nil 的 *TopicGroup 上调用发布/订阅方法时返回
+	// （例如 NewSubGroup 因前缀非法返回 nil 后未判空直接使用）
+	ErrNilGroup = errors.New("topic group is nil")
 )
 
 // WrapError 用附加的上下文信息包装错误

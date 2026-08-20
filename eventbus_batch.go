@@ -15,8 +15,10 @@ type BatchMessage struct {
 
 // BatchItemResult 单条消息的发布结果
 type BatchItemResult struct {
-	Topic        string        `json:"topic"`
-	Err          error         `json:"error"`
+	Topic string `json:"topic"`
+	Err   error  `json:"error"`
+	// Duration 为该消息在所有匹配通道中的最大入队/同步耗时（异步路径下为入队耗时，
+	// 非处理耗时）；多通道匹配时取最大值而非累加，避免单条消息耗时被虚高。
 	Duration     time.Duration `json:"duration"`
 	HandlerCount int           `json:"handler_count"`
 	Skipped      bool          `json:"skipped"`
@@ -105,7 +107,7 @@ func (e *EventBus) collectMatchingChannels(normalizedTopic string) []*channel {
 
 	// 直接匹配
 	if ch, ok := e.channels.Load(normalizedTopic); ok {
-		appendActive(ch.(*channel))
+		appendActive(ch)
 	}
 
 	// 使用 Trie 树查找所有匹配的通配符模式
@@ -115,14 +117,19 @@ func (e *EventBus) collectMatchingChannels(normalizedTopic string) []*channel {
 			continue // 已经处理过精确匹配
 		}
 		if ch, ok := e.channels.Load(pattern); ok {
-			appendActive(ch.(*channel))
+			appendActive(ch)
 		}
 	}
 
 	return chans
 }
 
-// PublishBatch 异步批量发布
+// PublishBatch 异步批量发布。
+//
+// 注意：与 Publish 一致，批量发布只投递「普通处理器」（Subscribe 系列），不投递响应式处理器
+// （SubscribeWithResponse 系列）。若某主题仅有响应式订阅而无普通处理器，对应消息会得到
+// ErrNoSubscriber；响应式请求-应答请改用 PublishSyncAll / PublishSyncAny。可用 HasHandlers
+// 判断主题是否存在可接收批量/异步投递的普通处理器（区别于含响应式的 HasSubscribers）。
 func (e *EventBus) PublishBatch(messages []BatchMessage) (*BatchResult, error) {
 	return e.publishBatchInternal(messages, true)
 }
@@ -242,7 +249,10 @@ func (e *EventBus) publishBatchInternal(messages []BatchMessage, async bool) (*B
 				if results[idx].Skipped || results[idx].Err != nil {
 					continue
 				}
-				results[idx].Duration += duration
+				// 多通道匹配时取最大耗时而非累加，避免单条消息 Duration 虚高失真。
+				if duration > results[idx].Duration {
+					results[idx].Duration = duration
+				}
 				if err != nil {
 					results[idx].Err = err
 					if firstError == nil {

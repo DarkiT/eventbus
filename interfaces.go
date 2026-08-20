@@ -1,8 +1,10 @@
 package eventbus
 
 import (
+	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,15 +40,22 @@ func (f FilterFunc) Filter(topic string, payload any) bool {
 	return f(topic, payload)
 }
 
+// smartFilterConfig 是 SmartFilter 的只读配置快照，通过 atomic 指针实现 Filter 热路径无锁读。
+// blocked / limits / window 均在写操作时整体 COW 替换，读方不加锁即可安全遍历。
+type smartFilterConfig struct {
+	blocked map[string]struct{}
+	limits  map[string]int
+	window  time.Duration
+}
+
 // SmartFilter 提供基础限流与主题阻断能力
 type SmartFilter struct {
-	mu       sync.Mutex
-	limits   map[string]int
-	counters map[string]*smartCounter
-	blocked  map[string]struct{}
-	window   time.Duration
-	stopCh   chan struct{}
-	stopped  bool
+	mu             sync.Mutex                        // 保护 counters 与配置写（COW）
+	config         atomic.Pointer[smartFilterConfig] // 配置快照，Filter 无锁读
+	counters       map[string]*smartCounter
+	stopCh         chan struct{}
+	stopped        bool
+	cleanupStarted bool
 }
 
 type smartCounter struct {
@@ -56,13 +65,16 @@ type smartCounter struct {
 
 // NewSmartFilter 创建智能过滤器，默认限流窗口为 1 分钟
 func NewSmartFilter() *SmartFilter {
-	return &SmartFilter{
-		limits:   make(map[string]int),
+	f := &SmartFilter{
 		counters: make(map[string]*smartCounter),
-		blocked:  make(map[string]struct{}),
-		window:   time.Minute,
 		stopCh:   make(chan struct{}),
 	}
+	f.config.Store(&smartFilterConfig{
+		blocked: make(map[string]struct{}),
+		limits:  make(map[string]int),
+		window:  time.Minute,
+	})
+	return f
 }
 
 // StartCleanup 启动后台清理协程，定期清理过期计数器。
@@ -74,10 +86,11 @@ func (f *SmartFilter) StartCleanup(interval time.Duration) {
 		return
 	}
 	f.mu.Lock()
-	if f.stopped {
+	if f.stopped || f.cleanupStarted {
 		f.mu.Unlock()
 		return
 	}
+	f.cleanupStarted = true
 	f.mu.Unlock()
 
 	go func() {
@@ -100,10 +113,11 @@ func (f *SmartFilter) cleanup() {
 		return
 	}
 	now := time.Now()
+	window := f.config.Load().window
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for topic, counter := range f.counters {
-		if now.Sub(counter.windowStart) >= f.window {
+		if now.Sub(counter.windowStart) >= window {
 			delete(f.counters, topic)
 		}
 	}
@@ -133,12 +147,15 @@ func (f *SmartFilter) SetLimit(topic string, limit int) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	old := f.config.Load()
+	newLimits := maps.Clone(old.limits)
 	if limit <= 0 {
-		delete(f.limits, normalized)
+		delete(newLimits, normalized)
 		delete(f.counters, normalized)
-		return
+	} else {
+		newLimits[normalized] = limit
 	}
-	f.limits[normalized] = limit
+	f.config.Store(&smartFilterConfig{blocked: old.blocked, limits: newLimits, window: old.window})
 }
 
 // BlockTopic 阻断指定主题（含其子层级）
@@ -152,7 +169,10 @@ func (f *SmartFilter) BlockTopic(topic string) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.blocked[normalized] = struct{}{}
+	old := f.config.Load()
+	newBlocked := maps.Clone(old.blocked)
+	newBlocked[normalized] = struct{}{}
+	f.config.Store(&smartFilterConfig{blocked: newBlocked, limits: old.limits, window: old.window})
 }
 
 // UnblockTopic 解除主题阻断
@@ -166,7 +186,10 @@ func (f *SmartFilter) UnblockTopic(topic string) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.blocked, normalized)
+	old := f.config.Load()
+	newBlocked := maps.Clone(old.blocked)
+	delete(newBlocked, normalized)
+	f.config.Store(&smartFilterConfig{blocked: newBlocked, limits: old.limits, window: old.window})
 }
 
 // SetWindow 调整限流窗口大小
@@ -178,8 +201,9 @@ func (f *SmartFilter) SetWindow(window time.Duration) {
 		return
 	}
 	f.mu.Lock()
-	f.window = window
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	old := f.config.Load()
+	f.config.Store(&smartFilterConfig{blocked: old.blocked, limits: old.limits, window: window})
 }
 
 // Filter 实现 EventFilter 接口
@@ -191,28 +215,33 @@ func (f *SmartFilter) Filter(topic string, payload any) bool {
 	if err != nil {
 		return true
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	// 无锁读取配置快照：阻断与限流判定不再抢占全局锁
+	cfg := f.config.Load()
 
-	for blocked := range f.blocked {
+	for blocked := range cfg.blocked {
 		if normalized == blocked || strings.HasPrefix(normalized, blocked+".") {
 			return false
 		}
 	}
 
-	if limit, ok := f.limits[normalized]; ok && limit > 0 {
-		now := time.Now()
-		counter := f.counters[normalized]
-		if counter == nil || now.Sub(counter.windowStart) >= f.window {
-			counter = &smartCounter{windowStart: now}
-			f.counters[normalized] = counter
-		}
-		if counter.count >= limit {
-			return false
-		}
-		counter.count++
+	limit, ok := cfg.limits[normalized]
+	if !ok || limit <= 0 {
+		return true // 无限流配置：无锁快速返回
 	}
 
+	// 仅限流主题需要更新计数器，此时才加锁
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	counter := f.counters[normalized]
+	if counter == nil || now.Sub(counter.windowStart) >= cfg.window {
+		counter = &smartCounter{windowStart: now}
+		f.counters[normalized] = counter
+	}
+	if counter.count >= limit {
+		return false
+	}
+	counter.count++
 	return true
 }
 

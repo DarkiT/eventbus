@@ -156,10 +156,14 @@ func jitter(d, max time.Duration) time.Duration {
 	}
 }
 
-// callReliableWithRetry 执行可靠处理器，按配置同步重试；所有尝试失败或遇到
-// 不可重试错误时触发死信回调。全程尊重 ctx：drain/超时/取消会中断退避等待。
+// callReliableWithRetry 执行可靠处理器，按配置同步重试；重试耗尽或遇到不可重试错误时
+// 触发死信回调。全程尊重 ctx：drain/超时/取消会中断退避等待。
+//
+// 死信语义：仅在「真正的投递失败」（重试耗尽或 RetryIf 判定不可重试）时落死信；
+// ctx 主动取消 / 超时是调用方放弃或投递生命周期结束，不视为投递失败，不触发死信，
+// 避免把「调用方取消」误报为「业务失败」污染告警。traceError 用于记录死信回调自身的 panic。
 // 返回最后一次错误（成功返回 nil）。
-func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string, payload any) error {
+func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string, payload any, traceError func(string, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -170,11 +174,13 @@ func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string,
 
 	var lastErr error
 	exhausted := false
+	canceled := false // ctx 取消/超时导致的中断，区别于业务重试耗尽
 	for attempt := 1; attempt <= cfg.maxAttempts; attempt++ {
 		// 每次尝试前检查 ctx，使 drain/取消尽快生效
 		if cerr := ctx.Err(); cerr != nil {
 			lastErr = cerr
 			exhausted = true
+			canceled = true
 			break
 		}
 		callErr := safeReliableCall(info, ctx, topic, payload)
@@ -183,7 +189,7 @@ func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string,
 		}
 		lastErr = callErr
 		// 不可重试错误直接结束
-		if cfg.retryIf != nil && !cfg.retryIf(callErr) {
+		if !cfg.retryIf(callErr) {
 			exhausted = true
 			break
 		}
@@ -199,6 +205,7 @@ func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string,
 				timer.Stop()
 				lastErr = ctx.Err()
 				exhausted = true
+				canceled = true
 				goto done
 			case <-timer.C:
 			}
@@ -206,8 +213,8 @@ func callReliableWithRetry(info *HandlerInfo, ctx context.Context, topic string,
 	}
 
 done:
-	if exhausted && cfg.deadLetter != nil && lastErr != nil {
-		invokeDeadLetter(cfg.deadLetter, topic, payload, lastErr)
+	if exhausted && !canceled && cfg.deadLetter != nil && lastErr != nil {
+		invokeDeadLetter(cfg.deadLetter, topic, payload, lastErr, traceError)
 	}
 	return lastErr
 }
@@ -223,7 +230,12 @@ func safeReliableCall(info *HandlerInfo, ctx context.Context, topic string, payl
 }
 
 // invokeDeadLetter 在 recover 保护下调用死信回调，避免回调异常拖垮投递路径。
-func invokeDeadLetter(h DeadLetterHandler, topic string, payload any, err error) {
-	defer func() { _ = recover() }()
+// 死信回调自身 panic 会被 recover 并经 traceError 上报，避免告警链断裂后无迹可查。
+func invokeDeadLetter(h DeadLetterHandler, topic string, payload any, err error, traceError func(string, error)) {
+	defer func() {
+		if r := recover(); r != nil && traceError != nil {
+			traceError(topic, fmt.Errorf("dead letter handler panic: %v", r))
+		}
+	}()
 	h(topic, payload, err)
 }

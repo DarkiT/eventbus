@@ -1,6 +1,7 @@
 package eventbus
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -155,6 +156,32 @@ func newHandlerInfo(handler any, priority int, isResponse bool) (*HandlerInfo, e
 	}, nil
 }
 
+// applySubscribeOptions 将订阅选项固化到处理器信息中。
+//
+// CustomID 会同步成为对外可见的 HandlerID，使响应式结果和 UnsubscribeByID 使用同一稳定标识。
+func applySubscribeOptions(info *HandlerInfo, options subscribeOptions) {
+	if info == nil {
+		return
+	}
+	info.Priority = options.priority
+	if options.customID == "" {
+		return
+	}
+	info.CustomID = options.customID
+	info.HandlerID = options.customID
+}
+
+// collectSubscribeOptions 合并订阅选项，nil option 会被忽略。
+func collectSubscribeOptions(opts []SubscribeOption) subscribeOptions {
+	var options subscribeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	return options
+}
+
 // callHandler 调用普通处理器，优先走快路径，反射仅用于通用兜底。
 func callHandler(info *HandlerInfo, ctx context.Context, topic string, payload any) (bool, error) {
 	if ctx == nil {
@@ -164,7 +191,11 @@ func callHandler(info *HandlerInfo, ctx context.Context, topic string, payload a
 		return false, nil
 	}
 	if info.filter != nil {
-		allowed, err := safeFilterInvoke(info.filter, topic, payload)
+		filterTopic := topic
+		if normalized, err := normalizeTopic(topic); err == nil {
+			filterTopic = normalized
+		}
+		allowed, err := safeFilterInvoke(info.filter, filterTopic, payload)
 		if err != nil {
 			return false, err
 		}
@@ -190,11 +221,27 @@ func callHandler(info *HandlerInfo, ctx context.Context, topic string, payload a
 	}
 	args[n] = reflect.ValueOf(topic)
 	n++
-	args[n] = reflect.ValueOf(payload)
+	args[n] = reflectArg(payload, info.fn.Type().In(n))
 	n++
 
 	info.fn.Call(args[:n])
 	return true, nil
+}
+
+// reflectArg 把 payload 转成可传给 reflect.Call 的 Value。
+// 未加保护时 nil interface 的 ValueOf 是 Invalid，Call 会 panic。
+func reflectArg(payload any, typ reflect.Type) reflect.Value {
+	if payload == nil || typ == nil {
+		if typ != nil {
+			return reflect.Zero(typ)
+		}
+		return reflect.Zero(reflect.TypeFor[any]())
+	}
+	value := reflect.ValueOf(payload)
+	if !value.IsValid() {
+		return reflect.Zero(typ)
+	}
+	return value
 }
 
 // compareHandlerOrder 比较两个处理器的执行顺序：优先级高的先执行，同优先级按订阅顺序稳定排序。
@@ -211,7 +258,7 @@ func compareHandlerOrder(a, b *HandlerInfo) int {
 	}
 
 	if a.Priority != b.Priority {
-		return b.Priority - a.Priority
+		return cmp.Compare(b.Priority, a.Priority)
 	}
 
 	if a.Sequence != b.Sequence {

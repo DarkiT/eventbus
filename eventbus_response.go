@@ -51,6 +51,7 @@ func (e *EventBus) publishSyncWithStrategy(
 		return nil, err
 	}
 	defer e.endPublish()
+	defer e.trackBlockedPublishLoop()()
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -162,6 +163,7 @@ func (e *EventBus) publishSyncWithStrategy(
 	var wg sync.WaitGroup
 	var resultMu sync.Mutex
 	successCount := int32(0)
+	var completed atomic.Int32
 	successSignal := make(chan struct{}, 1)
 
 	for i, handlerInfo := range responseHandlers {
@@ -222,8 +224,12 @@ func (e *EventBus) publishSyncWithStrategy(
 
 	for i, handlerInfo := range responseHandlers {
 		wg.Add(1)
+		e.inFlightResponses.Add(1)
 		go func(idx int, info *HandlerInfo) {
+			defer e.trackResponseWorker()()
+			defer e.inFlightResponses.Add(-1)
 			defer wg.Done()
+			defer completed.Add(1)
 			if !info.fn.IsValid() {
 				return
 			}
@@ -275,10 +281,21 @@ func (e *EventBus) publishSyncWithStrategy(
 		close(doneCh)
 	}()
 
+	rpcSucceeded := func() bool {
+		n := atomic.LoadInt32(&successCount)
+		if n == int32(len(responseHandlers)) {
+			return true
+		}
+		return strategy == "any" && n > 0
+	}
+
 	select {
 	case <-doneCh:
 	case <-runCtx.Done():
 		cause := context.Cause(runCtx)
+		if rpcSucceeded() {
+			break
+		}
 		switch {
 		case errors.Is(cause, errPublishAnySatisfied):
 			select {
@@ -296,45 +313,41 @@ func (e *EventBus) publishSyncWithStrategy(
 				return result, nil
 			}
 		case errors.Is(cause, context.DeadlineExceeded):
-			// deadline 到点时处理器可能恰好已全部完成：若已收敛则按结果返回，避免误报超时。
+			// 仅当处理器已按策略成功完成时才忽略 deadline；失败收敛仍报超时。
 			select {
 			case <-doneCh:
-				// 已全部完成，落到下方正常收敛路径
 			default:
-				e.traceError(normalizedTopic, cause)
-				return nil, newPublishTimeoutError(startTime)
 			}
-		default:
-			if strategy == "any" {
-				if atomic.LoadInt32(&successCount) > 0 {
-					result := buildResult(nil)
-					traceResult(result)
-					return result, nil
-				}
-
-				timer := time.NewTimer(20 * time.Millisecond)
-				select {
-				case <-successSignal:
-					timer.Stop()
-					result := buildResult(nil)
-					traceResult(result)
-					return result, nil
-				case <-doneCh:
-					timer.Stop()
-					result := buildResult(nil)
-					traceResult(result)
-					return result, nil
-				case <-timer.C:
-				}
-
-				if atomic.LoadInt32(&successCount) > 0 {
-					result := buildResult(nil)
-					traceResult(result)
-					return result, nil
-				}
+			if rpcSucceeded() {
+				break
 			}
 			e.traceError(normalizedTopic, cause)
-			return nil, cause
+			return nil, newPublishTimeoutError(startTime)
+		default:
+			wait := e.getTimeout()
+			if wait <= 0 {
+				wait = DefaultTimeout
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-doneCh:
+				timer.Stop()
+			case <-timer.C:
+				if strategy == "any" && atomic.LoadInt32(&successCount) > 0 {
+					result := buildResult(nil)
+					traceResult(result)
+					return result, nil
+				}
+				e.traceError(normalizedTopic, cause)
+				return nil, cause
+			}
+		}
+	}
+
+	if !rpcSucceeded() {
+		if cause := context.Cause(runCtx); errors.Is(cause, context.DeadlineExceeded) {
+			e.traceError(normalizedTopic, cause)
+			return nil, newPublishTimeoutError(startTime)
 		}
 	}
 
@@ -377,6 +390,7 @@ func (e *EventBus) publishSyncAnyValueInternal(
 		return nil, err
 	}
 	defer e.endPublish()
+	defer e.trackBlockedPublishLoop()()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -451,7 +465,10 @@ func (e *EventBus) publishSyncAnyValueInternal(
 	var wg sync.WaitGroup
 	for _, handlerInfo := range responseHandlers {
 		wg.Add(1)
+		e.inFlightResponses.Add(1)
 		go func(info *HandlerInfo) {
+			defer e.trackResponseWorker()()
+			defer e.inFlightResponses.Add(-1)
 			defer wg.Done()
 			outcome := firstSuccessOutcome{}
 			defer func() {
@@ -498,18 +515,45 @@ func (e *EventBus) publishSyncAnyValueInternal(
 				firstErr = outcome.err
 			}
 		case <-ctx.Done():
-			cleanup(false)
 			cause := context.Cause(ctx)
-			switch {
-			case errors.Is(cause, errPublishAnySatisfied):
+			if errors.Is(cause, errPublishAnySatisfied) {
+				cleanup(false)
 				return nil, ErrNoSubscriber
-			case errors.Is(cause, context.DeadlineExceeded):
-				e.traceError(normalizedTopic, cause)
-				return nil, newPublishTimeoutError(startTime)
-			default:
-				e.traceError(normalizedTopic, cause)
-				return nil, cause
 			}
+			wait := e.getTimeout()
+			if wait <= 0 {
+				wait = DefaultTimeout
+			}
+			timer := time.NewTimer(wait)
+			for remaining > 0 {
+				select {
+				case outcome := <-outcomeCh:
+					remaining--
+					if outcome.err == nil {
+						timer.Stop()
+						cancel(errPublishAnySatisfied)
+						cleanup(true)
+						return outcome.result, nil
+					}
+					if firstErr == nil {
+						firstErr = outcome.err
+					}
+				case <-timer.C:
+					cleanup(false)
+					if errors.Is(cause, context.DeadlineExceeded) {
+						e.traceError(normalizedTopic, cause)
+						return nil, newPublishTimeoutError(startTime)
+					}
+					e.traceError(normalizedTopic, cause)
+					return nil, cause
+				}
+			}
+			timer.Stop()
+			cleanup(false)
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, ErrNoSubscriber
 		}
 	}
 
@@ -542,7 +586,7 @@ func callResponseHandler(info *HandlerInfo, ctx context.Context, topic string, p
 	}
 	args[n] = reflect.ValueOf(topic)
 	n++
-	args[n] = reflect.ValueOf(payload)
+	args[n] = reflectArg(payload, info.fn.Type().In(n))
 	n++
 
 	outputs := info.fn.Call(args[:n])

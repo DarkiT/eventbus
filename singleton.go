@@ -6,9 +6,11 @@ import (
 	"sync/atomic"
 )
 
-// DefaultBus 全局默认事件总线实例
-// 建议：对于生产环境，推荐显式创建和管理 EventBus 实例以获得更好的控制和测试性
-var DefaultBus = New(defaultBufferSize)
+// defaultBus 是包级快捷方法背后的默认事件总线实例。
+//
+// 生产代码推荐显式创建并注入 EventBus 实例；包级快捷方法主要服务简单场景、脚本和示例。
+// defaultBus 保持私有，避免调用方绕过生命周期管理直接修改全局实例。
+var defaultBus = New(defaultBufferSize)
 
 // singleton 全局单例实例（内部使用）
 var (
@@ -33,7 +35,7 @@ func getSingleton() *EventBus {
 
 	// 使用 atomic.Bool 控制初始化，支持安全重置
 	if initialized.CompareAndSwap(false, true) {
-		storeSingleton(DefaultBus)
+		storeSingleton(defaultBus)
 	}
 
 	return loadSingleton()
@@ -42,17 +44,16 @@ func getSingleton() *EventBus {
 // ResetSingleton 重置单例对象，主要用于测试
 func ResetSingleton() {
 	mu.Lock()
-	defer mu.Unlock()
+	bus := loadSingleton()
+	storeSingleton((*EventBus)(nil))
+	initialized.Store(false)
+	defaultBus = New(defaultBufferSize)
+	mu.Unlock()
 
-	if bus := loadSingleton(); bus != nil {
+	// 不在 Close 期间持有包级锁：否则正在运行的 handler 回调 Close/ResetSingleton 会自死锁。
+	if bus != nil {
 		bus.Close()
 	}
-
-	storeSingleton((*EventBus)(nil))
-	initialized.Store(false) // 原子重置，支持重新创建
-
-	// 重新创建 DefaultBus 实例，确保测试隔离
-	DefaultBus = New(defaultBufferSize)
 }
 
 // Subscribe 订阅主题，使用全局单例
@@ -63,6 +64,16 @@ func Subscribe(topic string, handler any) error {
 // SubscribeWithPriority 带优先级订阅，使用全局单例
 func SubscribeWithPriority(topic string, handler any, priority int) error {
 	return getSingleton().SubscribeWithPriority(topic, handler, priority)
+}
+
+// SubscribeWithOptions 使用订阅选项订阅主题，使用全局单例。
+func SubscribeWithOptions(topic string, handler any, opts ...SubscribeOption) error {
+	return getSingleton().SubscribeWithOptions(topic, handler, opts...)
+}
+
+// SubscribeHandle 订阅主题并返回退订函数，使用全局单例。
+func SubscribeHandle(topic string, handler any, opts ...SubscribeOption) (UnsubscribeFunc, error) {
+	return getSingleton().SubscribeHandle(topic, handler, opts...)
 }
 
 // SubscribeOnce 一次性订阅，使用全局单例
@@ -93,6 +104,11 @@ func SubscribeReliable(topic string, handler ReliableHandler, opts ...RetryOptio
 // Unsubscribe 取消订阅主题，使用全局单例
 func Unsubscribe(topic string, handler any) error {
 	return getSingleton().Unsubscribe(topic, handler)
+}
+
+// UnsubscribeByID 通过稳定处理器 ID 取消订阅主题，使用全局单例。
+func UnsubscribeByID(topic string, handlerID string) error {
+	return getSingleton().UnsubscribeByID(topic, handlerID)
 }
 
 // UnsubscribeAll 取消主题的所有订阅，使用全局单例
@@ -145,11 +161,6 @@ func PublishWithContext(ctx context.Context, topic string, payload any) error {
 	return getSingleton().PublishWithContext(ctx, topic, payload)
 }
 
-// PublishAsyncWithContext 带上下文异步发布，使用全局单例
-func PublishAsyncWithContext(ctx context.Context, topic string, payload any) error {
-	return getSingleton().PublishAsyncWithContext(ctx, topic, payload)
-}
-
 // PublishSyncWithContext 带上下文同步发布，使用全局单例
 func PublishSyncWithContext(ctx context.Context, topic string, payload any) error {
 	return getSingleton().PublishSyncWithContext(ctx, topic, payload)
@@ -175,6 +186,11 @@ func GetStats() map[string]any {
 	return getSingleton().GetStats()
 }
 
+// GetTopicsByPrefix 返回指定前缀下的已注册主题列表，使用全局单例。
+func GetTopicsByPrefix(prefix string) []string {
+	return getSingleton().GetTopicsByPrefix(prefix)
+}
+
 // NewGroup 基于全局单例创建主题组
 func NewGroup(prefix string) *TopicGroup {
 	return getSingleton().NewGroup(prefix)
@@ -183,39 +199,49 @@ func NewGroup(prefix string) *TopicGroup {
 // Close 关闭全局单例。
 //
 // Close 为永久关闭语义：关闭后底层单例处于已关闭状态，包级函数会持续返回
-// ErrEventBusClosed。getSingleton 在单例为空时回落到 DefaultBus，而 Close 不重建
-// DefaultBus，因此关闭后单例不可用。如需恢复为全新可用实例，请使用 ResetSingleton
-// （它会重建 DefaultBus）。该行为由 Test_SingletonUnsubscribe 等契约锁定。
+// ErrEventBusClosed。getSingleton 在单例为空时回落到内部默认实例，而 Close 不重建
+// 默认实例，因此关闭后单例不可用。如需恢复为全新可用实例，请使用 ResetSingleton
+// （它会重建默认实例）。该行为由 Test_SingletonUnsubscribe 等契约锁定。
 func Close() {
 	mu.Lock()
-	defer mu.Unlock()
-
-	if bus := loadSingleton(); bus != nil {
+	bus := loadSingleton()
+	storeSingleton((*EventBus)(nil))
+	initialized.Store(false) // 重置标志；默认实例仍为已关闭实例，恢复需 ResetSingleton
+	mu.Unlock()
+	if bus != nil {
 		bus.Close()
 	}
-	storeSingleton((*EventBus)(nil))
-	initialized.Store(false) // 重置标志；DefaultBus 仍为已关闭实例，恢复需 ResetSingleton
 }
 
 // Shutdown 优雅关闭全局单例。
 //
-// Shutdown 会关闭当前 DefaultBus/单例并进入永久关闭语义；如需测试或重建可用实例，
+// Shutdown 会关闭当前内部默认实例/单例并进入永久关闭语义；如需测试或重建可用实例，
 // 调用 ResetSingleton。
 func Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mu.Lock()
-	defer mu.Unlock()
-
 	bus := loadSingleton()
 	if bus == nil && initialized.CompareAndSwap(false, true) {
-		storeSingleton(DefaultBus)
-		bus = DefaultBus
+		storeSingleton(defaultBus)
+		bus = defaultBus
 	}
 	if bus == nil {
+		mu.Unlock()
 		return nil
 	}
+	mu.Unlock()
+
+	// 不在排空期间持有包级锁：否则 handler 内再调 Close/Shutdown/ResetSingleton 会自死锁。
 	err := bus.Shutdown(ctx)
-	storeSingleton((*EventBus)(nil))
-	initialized.Store(false)
+
+	mu.Lock()
+	if loadSingleton() == bus {
+		storeSingleton((*EventBus)(nil))
+		initialized.Store(false)
+	}
+	mu.Unlock()
 	return err
 }
 

@@ -27,11 +27,6 @@ func (e *EventBus) PublishWithContext(ctx context.Context, topic string, payload
 	return e.publishInternal(ctx, topic, payload, true)
 }
 
-// PublishAsyncWithContext 显式的带上下文异步发布
-func (e *EventBus) PublishAsyncWithContext(ctx context.Context, topic string, payload any) error {
-	return e.publishInternal(ctx, topic, payload, true)
-}
-
 // PublishSyncWithContext 带上下文的同步发布
 func (e *EventBus) PublishSyncWithContext(ctx context.Context, topic string, payload any) error {
 	return e.publishInternal(ctx, topic, payload, false)
@@ -95,11 +90,7 @@ func (e *EventBus) publishInternal(ctx context.Context, topic string, payload an
 	if afterErr != nil {
 		return afterErr
 	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
+	// 入队/投递已成功则不再用 ctx.Err() 覆盖：否则调用方会当成失败去重试，造成重复投递。
 	return nil
 }
 
@@ -164,7 +155,7 @@ func (e *EventBus) deliverMessage(ctx context.Context, originalTopic, normalized
 		// 异步路径：使用 Trie 树高效匹配
 		// 1. 精确匹配
 		if ch, ok := e.channels.Load(normalizedTopic); ok {
-			channel := ch.(*channel)
+			channel := ch
 			if channel.handlerCount() > 0 {
 				deliveredChannels[channel] = true
 				if err := channel.publishAsync(ctx, originalTopic, payload); err != nil {
@@ -181,7 +172,7 @@ func (e *EventBus) deliverMessage(ctx context.Context, originalTopic, normalized
 				continue // 已经处理过精确匹配
 			}
 			if ch, ok := e.channels.Load(pattern); ok {
-				channel := ch.(*channel)
+				channel := ch
 				if deliveredChannels[channel] || channel.handlerCount() == 0 {
 					continue
 				}
@@ -224,7 +215,7 @@ func (e *EventBus) deliverMessage(ctx context.Context, originalTopic, normalized
 			var err error
 			if h.reliableFn != nil {
 				// 同步路径使用调用方 ctx：重试期间调用方阻塞等待，ctx 生命周期覆盖重试。
-				err = callReliableWithRetry(h, ctx, originalTopic, payload)
+				err = callReliableWithRetry(h, ctx, originalTopic, payload, e.traceError)
 			} else {
 				_, err = callHandler(h, ctx, originalTopic, payload)
 			}
@@ -250,6 +241,8 @@ func (e *EventBus) deliverMessage(ctx context.Context, originalTopic, normalized
 	if lastErr != nil {
 		return lastErr
 	}
+	// 同步路径：handler 已跑完后仍暴露调用方 ctx 取消，便于上层做超时判定。
+	// 异步路径只表示入队成功，不得用事后取消覆盖为失败（避免重试重复投递）。
 	if err := ctx.Err(); err != nil {
 		return err
 	}

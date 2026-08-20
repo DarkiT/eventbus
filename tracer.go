@@ -61,7 +61,15 @@ type LatencyStats struct {
 	sampleCount  atomic.Int64 // 采样次数
 }
 
-// MetricsTracer 实现基础的指标收集
+// defaultMaxTrackedTopics 是 MetricsTracer 每类统计 map 的默认主题跟踪上限，
+// 超过后不再为新主题创建统计条目，防止高基数动态主题（如带 ID 的 topic）导致内存无界增长。
+const defaultMaxTrackedTopics = 4096
+
+// MetricsTracer 实现基础的指标收集。
+//
+// 注意：queueStats / latencyStats / respLatency 按主题累积。为防止高基数动态主题造成内存
+// 无界增长，跟踪主题数受 maxTopics 上限约束（超限时丢弃新主题统计）；长生命周期场景可
+// 周期性调用 Reset 回收累积统计。
 type MetricsTracer struct {
 	mu              sync.RWMutex             // 添加互斥锁保护 map
 	messageCount    atomic.Int64             // 消息总数
@@ -72,6 +80,7 @@ type MetricsTracer struct {
 	latencyStats    map[string]*LatencyStats // 普通处理延迟统计
 	respLatency     map[string]*LatencyStats // 响应式处理延迟统计
 	slowThreshold   time.Duration            // 慢消费阈值
+	maxTopics       int                      // 每类统计 map 的主题跟踪上限，0 表示不限制
 }
 
 // NewMetricsTracer 创建新的指标追踪器
@@ -82,6 +91,7 @@ func NewMetricsTracer() *MetricsTracer {
 		latencyStats:    make(map[string]*LatencyStats), // 初始化延迟统计 map
 		respLatency:     make(map[string]*LatencyStats), // 初始化响应式延迟统计 map
 		slowThreshold:   time.Second,                    // 设置默认的慢消费阈值
+		maxTopics:       defaultMaxTrackedTopics,        // 主题跟踪上限，防止无界增长
 	}
 }
 
@@ -94,14 +104,17 @@ func (m *MetricsTracer) OnPublish(topic string, payload any, metadata PublishMet
 
 // OnSubscribe 在订阅时调用
 func (m *MetricsTracer) OnSubscribe(topic string, handler any) {
-	m.mu.Lock() // 获取写锁
-	if _, ok := m.subscriberCount[topic]; !ok {
-		counter := &atomic.Int32{}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Add(1) 必须在锁内完成：否则与 OnUnsubscribe 的 "Add(-1)+delete"（全程持锁）
+	// 存在 TOCTOU——本方法取到 counter 并解锁后、Add 之前，OnUnsubscribe 可能已把
+	// 该 counter 减到 0 并从 map 删除，随后这里的 Add(1) 只作用在已脱离 map 的孤儿
+	// counter 上，导致订阅数指标漂移。
+	counter, ok := m.subscriberCount[topic]
+	if !ok {
+		counter = &atomic.Int32{}
 		m.subscriberCount[topic] = counter
 	}
-	counter := m.subscriberCount[topic]
-	m.mu.Unlock() // 释放写锁
-
 	counter.Add(1)
 }
 
@@ -142,6 +155,10 @@ func (m *MetricsTracer) OnQueueFull(topic string, size int) {
 	m.mu.Lock() // 获取写锁
 	stats, ok := m.queueStats[topic]
 	if !ok {
+		if m.maxTopics > 0 && len(m.queueStats) >= m.maxTopics {
+			m.mu.Unlock()
+			return // 达到主题跟踪上限，丢弃新主题统计以防无界增长
+		}
 		stats = &QueueStats{}
 		m.queueStats[topic] = stats
 	}
@@ -176,6 +193,10 @@ func (m *MetricsTracer) OnSlowConsumer(topic string, latency time.Duration) {
 	m.mu.Lock() // 获取写锁
 	stats, ok := m.latencyStats[topic]
 	if !ok {
+		if m.maxTopics > 0 && len(m.latencyStats) >= m.maxTopics {
+			m.mu.Unlock()
+			return // 达到主题跟踪上限，丢弃新主题统计以防无界增长
+		}
 		stats = &LatencyStats{}
 		m.latencyStats[topic] = stats
 	}
@@ -203,6 +224,10 @@ func (m *MetricsTracer) OnSlowConsumerResponse(topic string, latency time.Durati
 	m.mu.Lock()
 	stats, ok := m.respLatency[topic]
 	if !ok {
+		if m.maxTopics > 0 && len(m.respLatency) >= m.maxTopics {
+			m.mu.Unlock()
+			return // 达到主题跟踪上限，丢弃新主题统计以防无界增长
+		}
 		stats = &LatencyStats{}
 		m.respLatency[topic] = stats
 	}
@@ -284,4 +309,21 @@ func (m *MetricsTracer) GetLatencyMetrics() map[string]map[string]map[string]any
 		"normal":   build(m.latencyStats),
 		"response": build(m.respLatency),
 	}
+}
+
+// Reset 清空所有按主题累积的统计（订阅计数、队列/延迟统计）与全局计数器。
+// 适用于长生命周期、高基数动态主题场景下的周期性回收，避免统计 map 无界增长。
+func (m *MetricsTracer) Reset() {
+	if m == nil {
+		return
+	}
+	m.messageCount.Store(0)
+	m.errorCount.Store(0)
+	m.processingTime.Store(0)
+	m.mu.Lock()
+	m.subscriberCount = make(map[string]*atomic.Int32)
+	m.queueStats = make(map[string]*QueueStats)
+	m.latencyStats = make(map[string]*LatencyStats)
+	m.respLatency = make(map[string]*LatencyStats)
+	m.mu.Unlock()
 }

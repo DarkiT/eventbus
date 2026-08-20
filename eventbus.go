@@ -17,10 +17,24 @@ const (
 	slowConsumerThreshold = 100 * time.Millisecond
 	// shutdownPollInterval Shutdown 排空判定时的队列轮询间隔
 	shutdownPollInterval = 5 * time.Millisecond
+	// defaultBufferPerP 表示每个 Go 调度并行度对应的默认缓冲槽位数。
+	defaultBufferPerP = 64
+	// minDefaultBufferSize 避免低规格环境默认缓冲过小，无法吸收短暂突发。
+	minDefaultBufferSize = 256
+	// maxDefaultBufferSize 避免高核机器按 topic 分配过大的 channel buffer。
+	maxDefaultBufferSize = 4096
 )
 
-// defaultBufferSize 默认缓冲区大小，根据CPU核心数动态设置
-var defaultBufferSize = runtime.NumCPU() * 64
+// defaultBufferSize 默认缓冲区大小，根据 Go 调度并行度动态设置并施加边界。
+var defaultBufferSize = calculateDefaultBufferSize(runtime.GOMAXPROCS(0))
+
+func calculateDefaultBufferSize(parallelism int) int {
+	if parallelism < 1 {
+		parallelism = 1
+	}
+	size := parallelism * defaultBufferPerP
+	return min(max(size, minDefaultBufferSize), maxDefaultBufferSize)
+}
 
 // validateTopic 校验主题是否合法（非空）
 func validateTopic(topic string) error {
@@ -41,12 +55,17 @@ type HandlerInfo struct {
 	retryConfig    *retryConfig
 	filter         EventFilter
 	Priority       int
-	ID             uintptr // 用于唯一标识处理器
-	HandlerID      string  // 预计算的处理器标识，避免热路径格式化分配
-	Sequence       uint64  // 订阅顺序，用于同优先级下保持稳定顺序
-	IsResponse     bool    // 标识是否为响应处理器
-	expectsContext bool    // 标识处理器是否期望 context
+	ID             uintptr   // 用于唯一标识处理器
+	HandlerID      string    // 预计算的处理器标识，避免热路径格式化分配
+	CustomID       string    // 调用方提供的稳定处理器 ID，用于优雅退订与结果标识
+	extraIDs       []uintptr // 额外退订查找键（如 SubscribeOnce 的原始 handler 指针）
+	Sequence       uint64    // 订阅顺序，用于同优先级下保持稳定顺序
+	IsResponse     bool      // 标识是否为响应处理器
+	expectsContext bool      // 标识处理器是否期望 context
 }
+
+// UnsubscribeFunc 取消一次订阅。可重复调用：首次执行退订，之后返回首次结果。
+type UnsubscribeFunc func() error
 
 type tracerHolder struct {
 	tracer EventTracer
@@ -94,7 +113,7 @@ func applyFiltersAndMiddlewares(filters []EventFilter, middlewares []IMiddleware
 // EventBus 优化后的事件总线
 type EventBus struct {
 	bufferSize          int
-	channels            *cowMap
+	channels            *cowMap[string, *channel]
 	topicIndex          *topicTrie   // Trie 树索引，用于高效通配符匹配
 	timeout             atomic.Int64 // 以纳秒存储超时，保证并发安全
 	subscriptionSeq     atomic.Uint64
@@ -103,9 +122,13 @@ type EventBus struct {
 	tracer              atomic.Value // 存储 EventTracer，避免读写竞态
 	filtersMu           sync.Mutex   // 保护 filters 写操作
 	middlewaresMu       sync.Mutex   // 保护 middlewares 写操作
+	registryMu          sync.Mutex   // 串行化 topic channel 的创建与空通道回收
 	closed              atomic.Bool
 	draining            atomic.Bool  // Shutdown 期间置位，拒绝新发布以允许队列排空
 	activePublishes     atomic.Int64 // 已通过接收检查、尚未完成入队/同步分发的发布调用
+	inFlightResponses   atomic.Int64 // PublishSyncAll/Any 已拉起、尚未返回的响应处理器
+	responseWorkers     sync.Map     // 响应处理器协程 ID，供 Shutdown 跳过自等待
+	blockedPublishLoops sync.Map     // 正阻塞在 PublishSyncAll/Any 内的 topic loop ID
 }
 
 // New 创建事件总线
@@ -124,7 +147,7 @@ func New(bufferSize ...int) *EventBus {
 
 	bus := &EventBus{
 		bufferSize: size,
-		channels:   newCowMap(),
+		channels:   newCowMap[string, *channel](),
 		topicIndex: newTopicTrie(),
 	}
 	// 初始化 COW 快照为空切片
@@ -192,59 +215,69 @@ func (e *EventBus) endPublish() {
 	}
 }
 
+// safeTrace 隔离第三方 EventTracer 回调的 panic。
+// 用户注入的 tracer 若在回调内 panic，不加隔离会沿发布/订阅路径逃逸拖垮整个调用
+// （库内 MetricsTracer 自身不会 panic，但契约上必须隔离第三方实现）。
+func safeTrace(fn func()) {
+	defer func() { _ = recover() }()
+	fn()
+}
+
 // traceError 封装错误追踪，避免重复的 nil 检查
 func (e *EventBus) traceError(topic string, err error) {
 	if err == nil {
 		return
 	}
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnError(topic, err)
+		safeTrace(func() { tracer.OnError(topic, err) })
 	}
 }
 
 // traceComplete 封装完成追踪
 func (e *EventBus) traceComplete(topic string, metadata CompleteMetadata) {
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnComplete(topic, metadata)
+		safeTrace(func() { tracer.OnComplete(topic, metadata) })
 	}
 }
 
 // traceSlowConsumer 封装慢消费者追踪，自动兼容响应式 tracer
 func (e *EventBus) traceSlowConsumer(topic string, latency time.Duration) {
 	if tracer := e.getTracer(); tracer != nil {
-		if resp, ok := tracer.(ResponseAwareTracer); ok {
-			resp.OnSlowConsumerResponse(topic, latency)
-			return
-		}
-		tracer.OnSlowConsumer(topic, latency)
+		safeTrace(func() {
+			if resp, ok := tracer.(ResponseAwareTracer); ok {
+				resp.OnSlowConsumerResponse(topic, latency)
+				return
+			}
+			tracer.OnSlowConsumer(topic, latency)
+		})
 	}
 }
 
 // traceSubscribe 封装订阅追踪
 func (e *EventBus) traceSubscribe(topic string, handler any) {
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnSubscribe(topic, handler)
+		safeTrace(func() { tracer.OnSubscribe(topic, handler) })
 	}
 }
 
 // traceUnsubscribe 封装退订追踪
 func (e *EventBus) traceUnsubscribe(topic string, handler any) {
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnUnsubscribe(topic, handler)
+		safeTrace(func() { tracer.OnUnsubscribe(topic, handler) })
 	}
 }
 
 // traceQueueFull 封装队列满追踪
 func (e *EventBus) traceQueueFull(topic string, size int) {
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnQueueFull(topic, size)
+		safeTrace(func() { tracer.OnQueueFull(topic, size) })
 	}
 }
 
 // tracePublish 封装发布追踪
 func (e *EventBus) tracePublish(topic string, payload any, metadata PublishMetadata) {
 	if tracer := e.getTracer(); tracer != nil {
-		tracer.OnPublish(topic, payload, metadata)
+		safeTrace(func() { tracer.OnPublish(topic, payload, metadata) })
 	}
 }
 

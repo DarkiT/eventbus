@@ -10,16 +10,16 @@
 //   - EventBus: 事件总线实例，管理主题订阅和消息分发。
 //   - channel: 每个主题对应一个 channel，负责处理器管理和消息分发。
 //   - topicTrie: Trie 树索引，用于高效通配符匹配。
-//   - cowMap: 写时复制 Map，实现无锁读取的订阅管理。
+//   - cowMap: sync.Map 背板的并发主题表，无锁读取、写入摊还 O(1)（历史名称，早期为写时复制实现）。
 //
 // 核心功能
 //
 //   - 高性能异步/同步发布: Publish、PublishSync 及 WithContext 版本。
-//   - 灵活订阅: Subscribe、SubscribeOnce、SubscribeWithPriority 等。
+//   - 灵活订阅: Subscribe、SubscribeOnce、SubscribeHandle、SubscribeWithPriority、SubscribeWithOptions 等。
 //   - 响应式同步: PublishSyncAll、PublishSyncAny 支持处理器返回值。
 //   - 通配符支持: 支持 `+`、`*`、`#` 三种通配符和混合分隔符（`.` 和 `/`）。
 //   - 事件过滤器: EventFilter 接口，提供 SmartFilter 实现限流和主题阻断。
-//   - 处理中间件: IMiddleware 接口，提供性能统计和负载转换。
+//   - 处理中间件: IMiddleware 接口，提供性能统计、负载转换和 DataKeyTracker 数据键观测。
 //   - 优先级机制: 处理器按优先级排序，同优先级按订阅顺序稳定执行。
 //   - 事件追踪: EventTracer 接口，监控发布、订阅、慢消费者等事件。
 //   - 批量操作: PublishBatch 支持批量发布，减少锁争用。
@@ -56,6 +56,21 @@
 //	bus.SubscribeWithPriority("order.created", handler, 10)
 //	bus.SubscribeWithPriority("order.created", handler, 0)
 //
+// 稳定订阅 ID
+//
+//	// 闭包处理器可通过返回的退订函数优雅退订
+//	cancel, _ := bus.SubscribeHandle("order.created", func(topic string, payload any) {
+//	    fmt.Printf("订单: %v\n", payload)
+//	})
+//	defer cancel()
+//
+//	// 或自行指定稳定 ID
+//	bus.SubscribeWithOptions("order.created", handler,
+//	    eventbus.WithHandlerID("audit-handler"),
+//	    eventbus.WithPriority(10),
+//	)
+//	bus.UnsubscribeByID("order.created", "audit-handler")
+//
 // 响应式同步发布
 //
 //	// 订阅带返回值的处理器
@@ -77,6 +92,11 @@
 //	// 添加中间件（统计、转换）
 //	middleware := eventbus.NewMiddleware()
 //	bus.Use(middleware)
+//
+//	// 可选：记录 map payload 的字符串 key，便于管理面观测事件形状
+//	tracker := eventbus.NewDataKeyTracker()
+//	bus.Use(tracker)
+//	keys := tracker.ListDataKeys("order.created")
 //
 // 批量发布
 //

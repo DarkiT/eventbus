@@ -17,19 +17,22 @@ type channel struct {
 	sync.RWMutex
 	topic            string
 	channel          chan any
-	handlers         []*HandlerInfo // 使用切片替代 map，支持优先级排序
-	closed           atomic.Bool    // 使用原子操作
+	handlers         atomic.Pointer[[]*HandlerInfo] // COW 快照：读无锁，写时持锁复制后原子替换，支持优先级排序
+	closed           atomic.Bool                    // 使用原子操作
 	stopCh           chan struct{}
 	eventBus         *EventBus
-	handlerMap       map[uintptr]*HandlerInfo // 用于快速查找和删除
-	responseHandlers []*HandlerInfo           // 新增：响应处理器列表
-	responseMap      map[uintptr]*HandlerInfo // 新增：响应处理器映射
+	handlerMap       map[uintptr]*HandlerInfo       // 快速查找/删除（写路径，锁保护）
+	customIDMap      map[string]*HandlerInfo        // 调用方自定义处理器 ID 映射（写路径，锁保护）
+	responseHandlers atomic.Pointer[[]*HandlerInfo] // COW 快照：响应处理器列表
+	responseMap      map[uintptr]*HandlerInfo       // 响应处理器映射（写路径，锁保护）
 	bufferSize       int
 	ctx              context.Context
 	cancel           context.CancelFunc
 	loopWG           sync.WaitGroup
 	pendingMessages  atomic.Int64 // 已成功进入异步投递路径、尚未完成处理的消息数
 	activeDeliveries atomic.Int64 // 正在执行 transfer 的消息数，供 Shutdown 判断同步投递是否完成
+	loopID           atomic.Uint64
+	nested           []messageEnvelope // 同 loop 协程重入发布，锁保护
 }
 
 // newChannel 创建优化后的通道
@@ -44,32 +47,54 @@ func newChannel(topic string, bufferSize int, bus *EventBus) *channel {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	c := &channel{
-		topic:            topic,
-		channel:          ch,
-		handlers:         make([]*HandlerInfo, 0),
-		handlerMap:       make(map[uintptr]*HandlerInfo),
-		responseHandlers: make([]*HandlerInfo, 0),        // 新增：初始化响应处理器列表
-		responseMap:      make(map[uintptr]*HandlerInfo), // 新增：初始化响应处理器映射
-		stopCh:           make(chan struct{}),
-		eventBus:         bus,
-		bufferSize:       bufferSize,
-		ctx:              ctx,
-		cancel:           cancel,
+		topic:       topic,
+		channel:     ch,
+		handlerMap:  make(map[uintptr]*HandlerInfo),
+		customIDMap: make(map[string]*HandlerInfo),
+		responseMap: make(map[uintptr]*HandlerInfo),
+		stopCh:      make(chan struct{}),
+		eventBus:    bus,
+		bufferSize:  bufferSize,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
+	// handlers / responseHandlers 为 atomic.Pointer，零值即空快照，无需显式初始化。
 
 	c.loopWG.Add(1)
 	go c.loop()
 	return c
 }
 
+// loadHandlers 无锁读取普通处理器切片的不可变快照（nil 视为空）。
+func (c *channel) loadHandlers() []*HandlerInfo {
+	if p := c.handlers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// storeHandlers 原子替换普通处理器切片快照，调用方须持写锁以串行化写并保证 COW 语义。
+func (c *channel) storeHandlers(h []*HandlerInfo) {
+	c.handlers.Store(&h)
+}
+
+// loadResponseHandlers 无锁读取响应处理器切片的不可变快照（nil 视为空）。
+func (c *channel) loadResponseHandlers() []*HandlerInfo {
+	if p := c.responseHandlers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// storeResponseHandlers 原子替换响应处理器切片快照，调用方须持写锁以串行化写并保证 COW 语义。
+func (c *channel) storeResponseHandlers(h []*HandlerInfo) {
+	c.responseHandlers.Store(&h)
+}
+
 // loop 优化的消息处理循环
 func (c *channel) loop() {
 	defer c.loopWG.Done()
-	defer func() {
-		if r := recover(); r != nil {
-			c.eventBus.traceError(c.topic, fmt.Errorf("panic in handler: %v\nstack: %s", r, debug.Stack()))
-		}
-	}()
+	c.loopID.Store(goroutineID())
 
 	for {
 		select {
@@ -77,21 +102,33 @@ func (c *channel) loop() {
 			if !ok {
 				return
 			}
-
-			func() {
-				defer c.pendingMessages.Add(-1)
-				if msg, ok := message.(messageEnvelope); ok {
-					c.transfer(msg.ctx, msg.topic, msg.payload)
-				} else {
-					c.transfer(context.Background(), c.topic, message)
-				}
-			}()
+			c.handleQueued(message)
 		case <-c.ctx.Done():
 			return
 		case <-c.stopCh:
+			// 空通道回收：排空已入队消息，避免 pendingMessages 泄漏。
+			// Close() 走 ctx.Done()，按文档立即丢弃剩余队列。
+			c.drainQueuedMessages()
+			c.drainNested()
+			c.cancel()
 			return
 		}
 	}
+}
+
+func (c *channel) handleQueued(message any) {
+	defer c.pendingMessages.Add(-1)
+	defer func() {
+		if r := recover(); r != nil {
+			c.eventBus.traceError(c.topic, fmt.Errorf("panic in handler: %v\nstack: %s", r, debug.Stack()))
+		}
+	}()
+	if msg, ok := message.(messageEnvelope); ok {
+		c.transfer(msg.ctx, msg.topic, msg.payload)
+	} else {
+		c.transfer(context.Background(), c.topic, message)
+	}
+	c.drainNested()
 }
 
 // transfer 优化的消息传递，支持优先级
@@ -102,9 +139,7 @@ func (c *channel) transfer(ctx context.Context, topic string, payload any) {
 	c.activeDeliveries.Add(1)
 	defer c.activeDeliveries.Add(-1)
 
-	c.RLock()
-	handlers := slices.Clone(c.handlers) // 复制切片避免并发问题
-	c.RUnlock()
+	handlers := c.loadHandlers() // 无锁读取不可变快照；遍历期间的订阅/退订会 COW 到新切片，不影响本快照
 
 	startTime := time.Now()
 	executed := 0
@@ -124,13 +159,9 @@ func (c *channel) transfer(ctx context.Context, topic string, payload any) {
 		})
 	}()
 
-	// 按优先级顺序执行处理器
+	// 已入队消息必须投给当前快照中的处理器。调用方取消只通过 handler 收到的 ctx
+	// 自行协作，避免 Publish/PublishWithContext 返回 nil 后整条消息被静默跳过。
 	for _, handlerInfo := range handlers {
-		if err := ctx.Err(); err != nil {
-			success = false
-			c.eventBus.traceError(topic, err)
-			return
-		}
 		func(info *HandlerInfo) {
 			if !info.fn.IsValid() {
 				return
@@ -146,7 +177,7 @@ func (c *channel) transfer(ctx context.Context, topic string, payload any) {
 			if info.reliableFn != nil {
 				// 异步路径下用 channel 生命周期 ctx，避免发布者短生命周期 ctx 短路重试；
 				// Close 时取消以终止重试，drain（Shutdown）时不取消以尽力完成已入队消息。
-				err = callReliableWithRetry(info, c.ctx, topic, payload)
+				err = callReliableWithRetry(info, c.ctx, topic, payload, c.eventBus.traceError)
 			} else {
 				_, err = callHandler(info, ctx, topic, payload)
 			}
@@ -158,28 +189,41 @@ func (c *channel) transfer(ctx context.Context, topic string, payload any) {
 	}
 }
 
-// handlerCount 返回普通处理器数量（加锁读取，避免并发读写竞态）。
+// handlerCount 返回普通处理器数量（无锁读取 COW 快照）。
 func (c *channel) handlerCount() int {
-	c.RLock()
-	count := len(c.handlers)
-	c.RUnlock()
-	return count
+	return len(c.loadHandlers())
 }
 
 // isIdle 返回通道是否既无待消费队列、也无正在执行的消息。
 func (c *channel) isIdle() bool {
-	if c == nil {
+	if c == nil || c.closed.Load() {
 		return true
 	}
 	return c.pendingMessages.Load() == 0 && c.activeDeliveries.Load() == 0
 }
 
-// totalHandlerCount 返回普通处理器与响应处理器总数。
+func (c *channel) abandonQueued() {
+	for {
+		select {
+		case <-c.channel:
+			c.pendingMessages.Add(-1)
+		default:
+			c.Lock()
+			n := len(c.nested)
+			c.nested = nil
+			c.Unlock()
+			if n > 0 {
+				c.pendingMessages.Add(-int64(n))
+			}
+			c.pendingMessages.Store(0)
+			return
+		}
+	}
+}
+
+// totalHandlerCount 返回普通处理器与响应处理器总数（无锁读取 COW 快照）。
 func (c *channel) totalHandlerCount() int {
-	c.RLock()
-	count := len(c.handlers) + len(c.responseHandlers)
-	c.RUnlock()
-	return count
+	return len(c.loadHandlers()) + len(c.loadResponseHandlers())
 }
 
 func (c *channel) subscribeHandlerInfo(handlerInfo *HandlerInfo, originalHandler any) error {
@@ -195,25 +239,144 @@ func (c *channel) subscribeHandlerInfo(handlerInfo *HandlerInfo, originalHandler
 	if c.closed.Load() {
 		return ErrChannelClosed
 	}
+	if handlerInfo.CustomID != "" {
+		if _, exists := c.customIDMap[handlerInfo.CustomID]; exists {
+			return ErrDuplicateHandler
+		}
+	}
 
 	if handlerInfo.IsResponse {
 		handlerInfo.Sequence = c.eventBus.nextSequence()
 		c.responseMap[handlerInfo.ID] = handlerInfo
-		idx := sort.Search(len(c.responseHandlers), func(i int) bool {
-			return c.responseHandlers[i].Priority < handlerInfo.Priority
+		old := c.loadResponseHandlers()
+		idx := sort.Search(len(old), func(i int) bool {
+			return old[i].Priority < handlerInfo.Priority
 		})
-		c.responseHandlers = slices.Insert(c.responseHandlers, idx, handlerInfo)
+		// 在旧快照的副本上插入，避免修改仍被读者持有的切片（COW）
+		c.storeResponseHandlers(slices.Insert(slices.Clone(old), idx, handlerInfo))
 	} else {
 		handlerInfo.Sequence = c.eventBus.nextSequence()
 		c.handlerMap[handlerInfo.ID] = handlerInfo
-		idx := sort.Search(len(c.handlers), func(i int) bool {
-			return c.handlers[i].Priority < handlerInfo.Priority
+		old := c.loadHandlers()
+		idx := sort.Search(len(old), func(i int) bool {
+			return old[i].Priority < handlerInfo.Priority
 		})
-		c.handlers = slices.Insert(c.handlers, idx, handlerInfo)
+		c.storeHandlers(slices.Insert(slices.Clone(old), idx, handlerInfo))
 	}
+	if handlerInfo.CustomID != "" {
+		c.customIDMap[handlerInfo.CustomID] = handlerInfo
+	}
+	c.indexHandlerLookups(handlerInfo)
 
 	c.eventBus.traceSubscribe(c.topic, originalHandler)
 	return nil
+}
+
+func (c *channel) indexHandlerLookups(info *HandlerInfo) {
+	if info == nil {
+		return
+	}
+	for _, extraID := range info.extraIDs {
+		if extraID == 0 || extraID == info.ID {
+			continue
+		}
+		if info.IsResponse {
+			c.responseMap[extraID] = info
+			continue
+		}
+		c.handlerMap[extraID] = info
+	}
+}
+
+func (c *channel) removeHandlerLocked(info *HandlerInfo) {
+	if info == nil {
+		return
+	}
+	if info.IsResponse {
+		if c.responseMap[info.ID] == info {
+			delete(c.responseMap, info.ID)
+		}
+		for _, extraID := range info.extraIDs {
+			if c.responseMap[extraID] == info {
+				delete(c.responseMap, extraID)
+			}
+		}
+		c.storeResponseHandlers(slices.DeleteFunc(slices.Clone(c.loadResponseHandlers()), func(h *HandlerInfo) bool {
+			return h == info
+		}))
+	} else {
+		if c.handlerMap[info.ID] == info {
+			delete(c.handlerMap, info.ID)
+		}
+		for _, extraID := range info.extraIDs {
+			if c.handlerMap[extraID] == info {
+				delete(c.handlerMap, extraID)
+			}
+		}
+		c.storeHandlers(slices.DeleteFunc(slices.Clone(c.loadHandlers()), func(h *HandlerInfo) bool {
+			return h == info
+		}))
+	}
+	if info.CustomID != "" && c.customIDMap[info.CustomID] == info {
+		delete(c.customIDMap, info.CustomID)
+	}
+}
+
+func (c *channel) drainQueuedMessages() {
+	for {
+		select {
+		case message, ok := <-c.channel:
+			if !ok {
+				return
+			}
+			func() {
+				defer c.pendingMessages.Add(-1)
+				if msg, ok := message.(messageEnvelope); ok {
+					c.transfer(msg.ctx, msg.topic, msg.payload)
+				} else {
+					c.transfer(context.Background(), c.topic, message)
+				}
+			}()
+		default:
+			c.drainNested()
+			return
+		}
+	}
+}
+
+func (c *channel) tryEnqueueNested(message messageEnvelope) bool {
+	if id := c.loopID.Load(); id == 0 || id != goroutineID() {
+		return false
+	}
+	c.Lock()
+	defer c.Unlock()
+	if c.closed.Load() {
+		return false
+	}
+	c.nested = append(c.nested, message)
+	return true
+}
+
+func (c *channel) drainNested() {
+	for {
+		c.Lock()
+		if len(c.nested) == 0 {
+			c.Unlock()
+			return
+		}
+		msg := c.nested[0]
+		c.nested = c.nested[1:]
+		c.Unlock()
+		func() {
+			defer c.pendingMessages.Add(-1)
+			defer func() {
+				if r := recover(); r != nil {
+					c.eventBus.traceError(c.topic, fmt.Errorf("panic in handler: %v\nstack: %s", r, debug.Stack()))
+				}
+			}()
+			c.transfer(msg.ctx, msg.topic, msg.payload)
+		}()
+	}
 }
 
 // subscribe 添加处理器
@@ -244,6 +407,12 @@ func (c *channel) publishAsync(ctx context.Context, topic string, payload any) e
 	if c.closed.Load() {
 		return ErrChannelClosed
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// 检查队列是否满
 	if c.bufferSize > 0 && len(c.channel) >= c.bufferSize {
@@ -273,6 +442,10 @@ func (c *channel) publishAsync(ctx context.Context, topic string, payload any) e
 			return nil
 		default:
 		}
+		if c.tryEnqueueNested(message) {
+			sent = true
+			return nil
+		}
 
 		timer := time.NewTimer(c.eventBus.getTimeout())
 		defer timer.Stop()
@@ -295,6 +468,10 @@ func (c *channel) publishAsync(ctx context.Context, topic string, payload any) e
 		sent = true
 		return nil
 	default:
+	}
+	if c.tryEnqueueNested(message) {
+		sent = true
+		return nil
 	}
 
 	timer := time.NewTimer(c.eventBus.getTimeout())
@@ -341,6 +518,9 @@ func (c *channel) publishBatchAsync(envelopes []messageEnvelope) error {
 				continue
 			default:
 			}
+			if c.tryEnqueueNested(env) {
+				continue
+			}
 
 			// 阻塞等待或超时/取消
 			timer := time.NewTimer(timeout)
@@ -380,6 +560,9 @@ func (c *channel) publishBatchAsync(envelopes []messageEnvelope) error {
 			sent = true
 			continue
 		default:
+		}
+		if c.tryEnqueueNested(env) {
+			continue
 		}
 
 		timer := time.NewTimer(timeout)
@@ -434,27 +617,53 @@ func (c *channel) unsubscribe(handler any) error {
 	c.Lock()
 	defer c.Unlock()
 
-	removed := false
-	if _, exists := c.handlerMap[handlerID]; exists {
-		delete(c.handlerMap, handlerID)
-		c.handlers = slices.DeleteFunc(c.handlers, func(h *HandlerInfo) bool {
-			return h.ID == handlerID
-		})
-		removed = true
+	var toRemove []*HandlerInfo
+	for _, info := range c.loadHandlers() {
+		if handlerMatches(info, handlerID) {
+			toRemove = append(toRemove, info)
+		}
 	}
-
-	if _, exists := c.responseMap[handlerID]; exists {
-		delete(c.responseMap, handlerID)
-		c.responseHandlers = slices.DeleteFunc(c.responseHandlers, func(h *HandlerInfo) bool {
-			return h.ID == handlerID
-		})
-		removed = true
+	for _, info := range c.loadResponseHandlers() {
+		if handlerMatches(info, handlerID) {
+			toRemove = append(toRemove, info)
+		}
 	}
-
-	if !removed {
+	if len(toRemove) == 0 {
 		return ErrNoSubscriber
 	}
+	for _, info := range toRemove {
+		c.removeHandlerLocked(info)
+	}
+	return nil
+}
 
+func handlerMatches(info *HandlerInfo, handlerID uintptr) bool {
+	if info == nil {
+		return false
+	}
+	if info.ID == handlerID {
+		return true
+	}
+	return slices.Contains(info.extraIDs, handlerID)
+}
+
+// unsubscribeByID 通过调用方提供的稳定处理器 ID 移除处理器。
+func (c *channel) unsubscribeByID(customID string) error {
+	if c.closed.Load() {
+		return ErrChannelClosed
+	}
+	if customID == "" {
+		return ErrInvalidHandlerID
+	}
+
+	c.Lock()
+	defer c.Unlock()
+
+	info, exists := c.customIDMap[customID]
+	if !exists {
+		return ErrNoSubscriber
+	}
+	c.removeHandlerLocked(info)
 	return nil
 }
 
@@ -466,14 +675,28 @@ func (c *channel) close() {
 
 	c.cancel()      // 取消context
 	close(c.stopCh) // 关闭停止信号
-	c.loopWG.Wait() // 等待loop退出
+	// handler 内调用 Close/Shutdown 时当前协程就是 loop，Wait 会自等待死锁。
+	// 响应处理器内 Shutdown 时，调用 PublishSyncAll 的 topic loop 正阻塞在本次 RPC 上，
+	// 同样不能 Wait，否则形成 loop → RPC → Close → Wait(loop) 环。
+	loopID := c.loopID.Load()
+	skipWait := loopID == goroutineID()
+	if !skipWait && c.eventBus != nil && c.eventBus.isInFlightResponseWorker() {
+		if _, blocked := c.eventBus.blockedPublishLoops.Load(loopID); blocked {
+			skipWait = true
+		}
+	}
+	if !skipWait {
+		c.loopWG.Wait()
+		c.abandonQueued()
+	}
 
 	// 保留底层通道，避免并发写协程发生 send on closed channel 的崩溃
 
 	c.Lock()
-	c.handlers = nil
+	c.storeHandlers(nil)
 	c.handlerMap = nil
-	c.responseHandlers = nil
+	c.customIDMap = nil
+	c.storeResponseHandlers(nil)
 	c.responseMap = nil
 	c.Unlock()
 }
@@ -485,7 +708,7 @@ func (c *channel) closeIfEmpty() bool {
 	}
 
 	c.Lock()
-	if len(c.handlers)+len(c.responseHandlers) != 0 {
+	if len(c.loadHandlers())+len(c.loadResponseHandlers()) != 0 {
 		c.Unlock()
 		return false
 	}
@@ -495,14 +718,18 @@ func (c *channel) closeIfEmpty() bool {
 	}
 	c.Unlock()
 
-	c.cancel()
+	// 只关闭 stopCh，不 cancel ctx。ctx.Done() 是 Close() 的「立即丢弃剩余队列」信号；
+	// 回收路径必须让 loop 走 stopCh 并排空已入队消息，否则 pendingMessages 会泄漏。
 	close(c.stopCh)
-	c.loopWG.Wait()
+	// 不在空通道回收路径等待 loop 退出：SubscribeOnce 等处理器可能在 channel
+	// loop goroutine 内触发退订，若此处等待会形成自等待死锁。底层消息 channel
+	// 不会被关闭，loop 会在当前 transfer 返回后观察到 stopCh 并自行退出。
 
 	c.Lock()
-	c.handlers = nil
+	c.storeHandlers(nil)
 	c.handlerMap = nil
-	c.responseHandlers = nil
+	c.customIDMap = nil
+	c.storeResponseHandlers(nil)
 	c.responseMap = nil
 	c.Unlock()
 	return true

@@ -1,7 +1,5 @@
 package eventbus
 
-import "slices"
-
 // getResponseHandlers 获取主题的所有响应处理器
 func (e *EventBus) getResponseHandlers(normalizedTopic string) []*HandlerInfo {
 	var responseHandlers []*HandlerInfo
@@ -9,11 +7,9 @@ func (e *EventBus) getResponseHandlers(normalizedTopic string) []*HandlerInfo {
 
 	// 直接匹配
 	if ch, ok := e.channels.Load(normalizedTopic); ok {
-		channel := ch.(*channel)
+		channel := ch
 		processedChannels[channel] = true
-		channel.RLock()
-		responseHandlers = append(responseHandlers, slices.Clone(channel.responseHandlers)...)
-		channel.RUnlock()
+		responseHandlers = append(responseHandlers, channel.loadResponseHandlers()...)
 	}
 
 	// 使用 Trie 树查找所有匹配的通配符模式
@@ -23,14 +19,12 @@ func (e *EventBus) getResponseHandlers(normalizedTopic string) []*HandlerInfo {
 			continue // 已经处理过精确匹配
 		}
 		if ch, ok := e.channels.Load(pattern); ok {
-			channel := ch.(*channel)
+			channel := ch
 			if processedChannels[channel] {
 				continue
 			}
 			processedChannels[channel] = true
-			channel.RLock()
-			responseHandlers = append(responseHandlers, slices.Clone(channel.responseHandlers)...)
-			channel.RUnlock()
+			responseHandlers = append(responseHandlers, channel.loadResponseHandlers()...)
 		}
 	}
 
@@ -44,11 +38,9 @@ func (e *EventBus) getHandlers(normalizedTopic string) []*HandlerInfo {
 
 	// 直接匹配
 	if ch, ok := e.channels.Load(normalizedTopic); ok {
-		channel := ch.(*channel)
+		channel := ch
 		processedChannels[channel] = true
-		channel.RLock()
-		handlers = append(handlers, slices.Clone(channel.handlers)...)
-		channel.RUnlock()
+		handlers = append(handlers, channel.loadHandlers()...)
 	}
 
 	// 使用 Trie 树查找所有匹配的通配符模式
@@ -58,14 +50,12 @@ func (e *EventBus) getHandlers(normalizedTopic string) []*HandlerInfo {
 			continue // 已经处理过精确匹配
 		}
 		if ch, ok := e.channels.Load(pattern); ok {
-			channel := ch.(*channel)
+			channel := ch
 			if processedChannels[channel] {
 				continue
 			}
 			processedChannels[channel] = true
-			channel.RLock()
-			handlers = append(handlers, slices.Clone(channel.handlers)...)
-			channel.RUnlock()
+			handlers = append(handlers, channel.loadHandlers()...)
 		}
 	}
 

@@ -1,12 +1,14 @@
 package eventbus
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,8 +72,15 @@ type HandlerWithPriority[T any] struct {
 	ResponseHandlerWithContext PipeResponseHandlerWithContext[T]
 	Priority                   int
 	ID                         uintptr
-	CustomID                   string // 自定义 ID，用于闭包去重
+	CustomID                   string    // 自定义 ID，用于闭包去重
+	extraIDs                   []uintptr // 额外退订查找键（如 SubscribeOnce 的原始 handler 指针）
 	expectsContext             bool
+}
+
+var pipeSubscriptionSeq atomic.Uint64
+
+func nextPipeSubscriptionID(prefix string) string {
+	return prefix + "_" + strconv.FormatUint(pipeSubscriptionSeq.Add(1), 10)
 }
 
 // SubscribeOption 订阅选项
@@ -111,6 +120,8 @@ type Pipe[T any] struct {
 	timeout          time.Duration
 	ctx              context.Context
 	cancel           context.CancelFunc
+	loopID           atomic.Uint64
+	nested           []T
 }
 
 // NewPipe 创建一个无缓冲的管道
@@ -164,21 +175,30 @@ func newPipe[T any](bufferSize int, timeout time.Duration) *Pipe[T] {
 	return p
 }
 
-func (p *Pipe[T]) loop() {
-	defer func() {
-		_ = recover()
-	}()
+func (p *Pipe[T]) ensureOpenLocked() error {
+	if p.closed.Load() || p.handlerMap == nil {
+		return ErrChannelClosed
+	}
+	return nil
+}
 
+func (p *Pipe[T]) loop() {
+	p.loopID.Store(goroutineID())
 	for {
 		select {
 		case payload, ok := <-p.channel:
 			if !ok {
 				return
 			}
-			p.transfer(payload)
+			func() {
+				defer func() { _ = recover() }()
+				p.transfer(payload)
+				p.drainNested()
+			}()
 		case <-p.ctx.Done():
 			return
 		case <-p.stopCh:
+			p.drainNested()
 			return
 		}
 	}
@@ -214,7 +234,8 @@ func (p *Pipe[T]) SubscribeOnce(handler Handler[T]) error {
 }
 
 // SubscribeOnceWithPriority 带优先级的一次性订阅
-// 使用 atomic.Bool 确保并发场景下只执行一次，并在首次执行后自动退订
+// 使用 atomic.Bool 确保并发场景下只执行一次，并在首次执行后自动退订。
+// Unsubscribe(handler) 可在触发前用原始处理器取消。
 func (p *Pipe[T]) SubscribeOnceWithPriority(handler Handler[T], priority int) error {
 	if p.closed.Load() {
 		return ErrChannelClosed
@@ -224,17 +245,70 @@ func (p *Pipe[T]) SubscribeOnceWithPriority(handler Handler[T], priority int) er
 		return ErrHandlerIsNotFunc
 	}
 
+	originalID, err := functionPointer(handler)
+	if err != nil {
+		return err
+	}
+
 	var done atomic.Bool
-	var wrapped func(T)
-	wrapped = func(payload T) {
+	onceID := nextPipeSubscriptionID("once")
+	wrapped := func(payload T) {
 		if !done.CompareAndSwap(false, true) {
 			return
 		}
-		defer func() { _ = p.Unsubscribe(wrapped) }()
+		defer func() { _ = p.UnsubscribeByID(onceID) }()
 		handler(payload)
 	}
 
-	return p.SubscribeWithPriority(wrapped, priority)
+	handlerInfo := &HandlerWithPriority[T]{
+		Handler:  wrapped,
+		Priority: priority,
+		ID:       uintptr(pipeSubscriptionSeq.Add(1)),
+		CustomID: onceID,
+		extraIDs: []uintptr{originalID},
+	}
+
+	p.Lock()
+	defer p.Unlock()
+	if err := p.ensureOpenLocked(); err != nil {
+		return err
+	}
+	p.customIDMap[onceID] = handlerInfo
+	p.handlerMap[handlerInfo.ID] = handlerInfo
+	p.handlerMap[originalID] = handlerInfo
+	p.handlers = append(p.handlers, handlerInfo)
+	slices.SortFunc(p.handlers, func(a, b *HandlerWithPriority[T]) int {
+		return cmp.Compare(b.Priority, a.Priority)
+	})
+	return nil
+}
+
+// SubscribeHandle 订阅并返回退订函数，适合闭包处理器精确退订。
+func (p *Pipe[T]) SubscribeHandle(handler Handler[T], opts ...SubscribeOption) (UnsubscribeFunc, error) {
+	if p.closed.Load() {
+		return nil, ErrChannelClosed
+	}
+	if handler == nil {
+		return nil, ErrHandlerIsNotFunc
+	}
+
+	options := collectSubscribeOptions(opts)
+	id := options.customID
+	if id == "" {
+		id = nextPipeSubscriptionID("sub")
+	}
+	if err := p.SubscribeWithOptions(handler, WithHandlerID(id), WithPriority(options.priority)); err != nil {
+		return nil, err
+	}
+
+	var once atomic.Bool
+	var unsubErr error
+	return func() error {
+		if once.CompareAndSwap(false, true) {
+			unsubErr = p.UnsubscribeByID(id)
+		}
+		return unsubErr
+	}, nil
 }
 
 // SubscribeWithResponse 向管道添加一个响应式处理器
@@ -267,6 +341,9 @@ func (p *Pipe[T]) SubscribeWithResponseAndPriority(handler PipeResponseHandler[T
 
 	p.Lock()
 	defer p.Unlock()
+	if err := p.ensureOpenLocked(); err != nil {
+		return nil, err
+	}
 
 	// 添加到映射表
 	p.handlerMap[handlerID] = handlerInfo
@@ -274,13 +351,13 @@ func (p *Pipe[T]) SubscribeWithResponseAndPriority(handler PipeResponseHandler[T
 	// 添加到响应式处理器切片并按优先级排序
 	p.responseHandlers = append(p.responseHandlers, handlerInfo)
 	slices.SortFunc(p.responseHandlers, func(a, b *HandlerWithPriority[T]) int {
-		return b.Priority - a.Priority // 降序排列
+		return cmp.Compare(b.Priority, a.Priority) // 降序排列
 	})
 
 	return func() {
 		p.Lock()
 		defer p.Unlock()
-		if p.closed.Load() {
+		if p.closed.Load() || p.handlerMap == nil {
 			return
 		}
 		delete(p.handlerMap, handlerID)
@@ -328,17 +405,20 @@ func (p *Pipe[T]) SubscribeWithResponseContextHandleAndPriority(handler PipeResp
 
 	p.Lock()
 	defer p.Unlock()
+	if err := p.ensureOpenLocked(); err != nil {
+		return nil, err
+	}
 
 	p.handlerMap[handlerID] = handlerInfo
 	p.responseHandlers = append(p.responseHandlers, handlerInfo)
 	slices.SortFunc(p.responseHandlers, func(a, b *HandlerWithPriority[T]) int {
-		return b.Priority - a.Priority
+		return cmp.Compare(b.Priority, a.Priority)
 	})
 
 	return func() {
 		p.Lock()
 		defer p.Unlock()
-		if p.closed.Load() {
+		if p.closed.Load() || p.handlerMap == nil {
 			return
 		}
 		delete(p.handlerMap, handlerID)
@@ -377,6 +457,9 @@ func (p *Pipe[T]) SubscribeWithPriority(handler Handler[T], priority int) error 
 
 	p.Lock()
 	defer p.Unlock()
+	if err := p.ensureOpenLocked(); err != nil {
+		return err
+	}
 
 	// 添加到映射表
 	p.handlerMap[handlerID] = handlerInfo
@@ -384,7 +467,7 @@ func (p *Pipe[T]) SubscribeWithPriority(handler Handler[T], priority int) error 
 	// 添加到切片并按优先级排序
 	p.handlers = append(p.handlers, handlerInfo)
 	slices.SortFunc(p.handlers, func(a, b *HandlerWithPriority[T]) int {
-		return b.Priority - a.Priority // 降序排列
+		return cmp.Compare(b.Priority, a.Priority) // 降序排列
 	})
 
 	return nil
@@ -421,6 +504,9 @@ func (p *Pipe[T]) SubscribeWithOptions(handler Handler[T], opts ...SubscribeOpti
 
 	p.Lock()
 	defer p.Unlock()
+	if err := p.ensureOpenLocked(); err != nil {
+		return err
+	}
 
 	// 如果有自定义 ID，检查是否已存在
 	if options.customID != "" {
@@ -436,7 +522,7 @@ func (p *Pipe[T]) SubscribeWithOptions(handler Handler[T], opts ...SubscribeOpti
 	// 添加到切片并按优先级排序
 	p.handlers = append(p.handlers, handlerInfo)
 	slices.SortFunc(p.handlers, func(a, b *HandlerWithPriority[T]) int {
-		return b.Priority - a.Priority // 降序排列
+		return cmp.Compare(b.Priority, a.Priority) // 降序排列
 	})
 
 	return nil
@@ -449,7 +535,7 @@ func (p *Pipe[T]) UnsubscribeByID(customID string) error {
 	}
 
 	if customID == "" {
-		return ErrInvalidTopic
+		return ErrInvalidHandlerID
 	}
 
 	p.Lock()
@@ -459,18 +545,7 @@ func (p *Pipe[T]) UnsubscribeByID(customID string) error {
 	if !exists {
 		return ErrNoSubscriber
 	}
-
-	// 从自定义 ID 映射中删除
-	delete(p.customIDMap, customID)
-
-	// 从函数指针映射中删除
-	delete(p.handlerMap, handlerInfo.ID)
-
-	// 从切片中删除
-	p.handlers = slices.DeleteFunc(p.handlers, func(h *HandlerWithPriority[T]) bool {
-		return h.ID == handlerInfo.ID
-	})
-
+	p.removeHandlerLocked(handlerInfo)
 	return nil
 }
 
@@ -488,18 +563,54 @@ func (p *Pipe[T]) Unsubscribe(handler Handler[T]) error {
 	p.Lock()
 	defer p.Unlock()
 
-	// 从映射表中删除
-	if _, exists := p.handlerMap[handlerID]; !exists {
+	info, exists := p.handlerMap[handlerID]
+	if !exists {
+		for _, h := range p.handlers {
+			if pipeHandlerMatches(h, handlerID) {
+				info = h
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
 		return ErrNoSubscriber
 	}
-	delete(p.handlerMap, handlerID)
-
-	// 从切片中删除
-	p.handlers = slices.DeleteFunc(p.handlers, func(h *HandlerWithPriority[T]) bool {
-		return h.ID == handlerID
-	})
-
+	p.removeHandlerLocked(info)
 	return nil
+}
+
+func pipeHandlerMatches[T any](info *HandlerWithPriority[T], handlerID uintptr) bool {
+	if info == nil {
+		return false
+	}
+	if info.ID == handlerID {
+		return true
+	}
+	return slices.Contains(info.extraIDs, handlerID)
+}
+
+func (p *Pipe[T]) removeHandlerLocked(info *HandlerWithPriority[T]) {
+	if info == nil {
+		return
+	}
+	if p.handlerMap[info.ID] == info {
+		delete(p.handlerMap, info.ID)
+	}
+	for _, extraID := range info.extraIDs {
+		if p.handlerMap[extraID] == info {
+			delete(p.handlerMap, extraID)
+		}
+	}
+	if info.CustomID != "" && p.customIDMap[info.CustomID] == info {
+		delete(p.customIDMap, info.CustomID)
+	}
+	p.handlers = slices.DeleteFunc(p.handlers, func(h *HandlerWithPriority[T]) bool {
+		return h == info
+	})
+	p.responseHandlers = slices.DeleteFunc(p.responseHandlers, func(h *HandlerWithPriority[T]) bool {
+		return h == info
+	})
 }
 
 // Publish 异步发送消息给所有订阅者。
@@ -520,6 +631,15 @@ func (p *Pipe[T]) Publish(payload T) error {
 
 	// 使用 NewTimer 并在退出时 Stop，与 PublishBatch 实现保持一致，
 	// 避免依赖 time.After 的延迟回收语义。
+	select {
+	case ch <- payload:
+		return nil
+	default:
+	}
+	if p.tryEnqueueNested(payload) {
+		return nil
+	}
+
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -529,6 +649,36 @@ func (p *Pipe[T]) Publish(payload T) error {
 		return ErrChannelClosed
 	case <-timer.C:
 		return ErrPublishTimeout
+	}
+}
+
+func (p *Pipe[T]) tryEnqueueNested(payload T) bool {
+	if id := p.loopID.Load(); id == 0 || id != goroutineID() {
+		return false
+	}
+	p.Lock()
+	defer p.Unlock()
+	if p.closed.Load() {
+		return false
+	}
+	p.nested = append(p.nested, payload)
+	return true
+}
+
+func (p *Pipe[T]) drainNested() {
+	for {
+		p.Lock()
+		if len(p.nested) == 0 {
+			p.Unlock()
+			return
+		}
+		payload := p.nested[0]
+		p.nested = p.nested[1:]
+		p.Unlock()
+		func() {
+			defer func() { _ = recover() }()
+			p.transfer(payload)
+		}()
 	}
 }
 
@@ -545,6 +695,15 @@ func (p *Pipe[T]) PublishWithContext(ctx context.Context, payload T) error {
 	ch := p.channel
 	stopCh := p.stopCh
 	p.RUnlock()
+
+	select {
+	case ch <- payload:
+		return nil
+	default:
+	}
+	if p.tryEnqueueNested(payload) {
+		return nil
+	}
 
 	select {
 	case ch <- payload:
@@ -585,6 +744,18 @@ func (p *Pipe[T]) PublishBatch(payloads []T) (*PipeBatchResult, error) {
 	success := 0
 
 	for _, payload := range payloads {
+		// 快路径：队列有空位时立即写入，避免每条消息都分配 timer。
+		select {
+		case ch <- payload:
+			success++
+			continue
+		default:
+		}
+		if p.tryEnqueueNested(payload) {
+			success++
+			continue
+		}
+
 		timer := time.NewTimer(timeout)
 		select {
 		case ch <- payload:
@@ -708,7 +879,6 @@ func (p *Pipe[T]) publishSyncWithStrategy(ctx context.Context, payload T, strate
 	var wg sync.WaitGroup
 	var resultMu sync.Mutex
 	var successCounter atomic.Int32
-	successSignal := make(chan struct{}, 1)
 
 	for i, handlerInfo := range responseHandlers {
 		results[i].HandlerID = fmt.Sprintf("handler_%d", handlerInfo.ID)
@@ -759,10 +929,6 @@ func (p *Pipe[T]) publishSyncWithStrategy(ctx context.Context, payload T, strate
 
 			if success {
 				successCounter.Add(1)
-				select {
-				case successSignal <- struct{}{}:
-				default:
-				}
 				if strategy == "any" {
 					cancel(errPublishAnySatisfied)
 				}
@@ -819,41 +985,52 @@ func (p *Pipe[T]) publishSyncWithStrategy(ctx context.Context, payload T, strate
 				return buildSnapshot(), nil
 			}
 		case errors.Is(cause, context.DeadlineExceeded):
+			pipeSucceeded := successCounter.Load() == int32(len(responseHandlers)) ||
+				(strategy == "any" && successCounter.Load() > 0)
+			if !pipeSucceeded {
+				select {
+				case <-doneCh:
+					pipeSucceeded = successCounter.Load() == int32(len(responseHandlers)) ||
+						(strategy == "any" && successCounter.Load() > 0)
+				default:
+				}
+			}
+			if pipeSucceeded {
+				break
+			}
 			if internalTimeoutApplied {
 				return buildSnapshot(), newPublishTimeoutError(startTime)
 			}
 			return buildSnapshot(), cause
 		default:
-			if strategy == "any" {
-				if successCounter.Load() > 0 {
+			wait := p.timeout
+			if wait <= 0 {
+				wait = DefaultTimeout
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-doneCh:
+				timer.Stop()
+			case <-timer.C:
+				if strategy == "any" && successCounter.Load() > 0 {
 					return buildSnapshot(), nil
 				}
+				return buildSnapshot(), cause
+			}
+		}
+	}
 
-				grace := p.timeout
-				if grace <= 0 || grace > 20*time.Millisecond {
-					grace = 20 * time.Millisecond
-				}
-
-				timer := time.NewTimer(grace)
-				select {
-				case <-successSignal:
-					timer.Stop()
-					return buildSnapshot(), nil
-				case <-doneCh:
-					timer.Stop()
-					return buildSnapshot(), nil
-				case <-timer.C:
-				}
-
-				if successCounter.Load() > 0 {
-					return buildSnapshot(), nil
-				}
+	if successCounter.Load() != int32(len(responseHandlers)) &&
+		!(strategy == "any" && successCounter.Load() > 0) {
+		if cause := context.Cause(runCtx); errors.Is(cause, context.DeadlineExceeded) {
+			if internalTimeoutApplied {
+				return buildSnapshot(), newPublishTimeoutError(startTime)
 			}
 			return buildSnapshot(), cause
 		}
 	}
 
-	// 统计结果
+	// 统计结果。处理器已全部返回后，不再把调用方/handler 取消的 ctx 误报为失败。
 	successCount := 0
 	failureCount := 0
 	for _, result := range results {
@@ -861,20 +1038,6 @@ func (p *Pipe[T]) publishSyncWithStrategy(ctx context.Context, payload T, strate
 			successCount++
 		} else {
 			failureCount++
-		}
-	}
-
-	// 上下文取消：all 策略直接返回错误；any 策略在没有成功结果时返回错误
-	if errCtx := runCtx.Err(); errCtx != nil {
-		if strategy == "all" || successCount == 0 {
-			return &PipeSyncResult{
-				Success:      false,
-				HandlerCount: len(responseHandlers),
-				SuccessCount: successCount,
-				FailureCount: len(responseHandlers) - successCount,
-				Results:      results,
-				TotalTime:    time.Since(startTime),
-			}, errCtx
 		}
 	}
 
@@ -959,6 +1122,7 @@ func (p *Pipe[T]) Close() {
 	p.Lock()
 	p.handlers = nil
 	p.handlerMap = nil
+	p.customIDMap = nil
 	p.responseHandlers = nil
 	p.Unlock()
 }
